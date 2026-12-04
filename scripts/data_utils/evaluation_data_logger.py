@@ -21,6 +21,8 @@ class EvaluationDataLogger:
         self._timestamp_buf = []
         self._joint_position_buf = []
         self._pose_buf = []
+        self._sparse_bin_buf: dict[int, list[np.ndarray]] = {}  # env id -> structured row arrays awaiting flush
+        self._sparse_bin_buf_rows: dict[int, int] = {}
 
         self.compression_level = compression_level
         return
@@ -216,26 +218,49 @@ class EvaluationDataLogger:
     def save_sparse_bin_counts(
         self, timestamp: float, sparse_bin_updates: dict[dict[str, torch.Tensor]], last_obs: bool = False
     ) -> None:
-        # print("FLUSH: sparse_bin_counts")
+        """Buffer one step's sparse bin updates; write them when an env's buffer reaches a chunk, or on ``last_obs``.
+
+        All envs' updates come to the CPU in a single transfer per step.
+        """
+        fields = ("instance_idx", "length_bin", "theta_bin", "count_delta")
+        env_ids, lengths, parts = [], [], []
+        for env_key, env_data in sparse_bin_updates.items():
+            len_data = torch.numel(env_data["instance_idx"])
+            if len_data == 0:
+                continue
+            env_ids.append(int(env_key.split("_")[1]))
+            lengths.append(len_data)
+            parts.append(torch.stack([env_data[k].to(torch.int64) for k in fields]))
+        if parts:
+            host = torch.cat(parts, dim=1).cpu().numpy()  # (4, total rows)
+            offset = 0
+            for env_id, len_data in zip(env_ids, lengths):
+                rows = np.zeros(len_data, dtype=self.sparse_bin_count_dtype)
+                rows["timestamp"] = timestamp  # broadcast timestamp to all rows
+                for i, k in enumerate(fields):
+                    rows[k] = host[i, offset : offset + len_data]
+                offset += len_data
+                self._sparse_bin_buf.setdefault(env_id, []).append(rows)
+                self._sparse_bin_buf_rows[env_id] = self._sparse_bin_buf_rows.get(env_id, 0) + len_data
+
+        full = any(n >= self.sparse_bin_count_chunk_steps for n in self._sparse_bin_buf_rows.values())
+        if full or last_obs:
+            self._flush_sparse_bin_counts()
+        return
+
+    def _flush_sparse_bin_counts(self) -> None:
+        if not self._sparse_bin_buf:
+            return
         with h5.File(self.datafile_path, "a") as file:
             group_sparse_bin_updates = file["sparse_bin_updates"]
-            for env_key, env_data in sparse_bin_updates.items():
-                env_id = int(env_key.split("_")[1])
-                len_data = torch.numel(env_data["instance_idx"])
-                if len_data == 0:
-                    continue
-
-                rows = np.zeros(len_data, dtype=self.sparse_bin_count_dtype)
-                rows["timestamp"] = timestamp  # broadcast timestamp to all rowws
-                rows["instance_idx"] = env_data["instance_idx"].cpu().numpy()
-                rows["length_bin"] = env_data["length_bin"].cpu().numpy()
-                rows["theta_bin"] = env_data["theta_bin"].cpu().numpy()
-                rows["count_delta"] = env_data["count_delta"].cpu().numpy()
-
+            for env_id, chunks in self._sparse_bin_buf.items():
+                new_data = np.concatenate(chunks)
                 env_dset = group_sparse_bin_updates[f"{env_id}"]
                 row_count = env_dset.shape[0]
-                env_dset.resize(row_count + len_data, axis=0)
-                env_dset[row_count : row_count + len_data] = rows
+                env_dset.resize(row_count + new_data.shape[0], axis=0)
+                env_dset[row_count:] = new_data
+        self._sparse_bin_buf.clear()
+        self._sparse_bin_buf_rows.clear()
         return
 
     # def save_bin_counts_metadata(self, bin_count_metadata: dict) -> None:
@@ -267,7 +292,10 @@ class EvaluationDataLogger:
         """
         Save NBVEvaluator.instance_coverage() output as ``instance_coverage/<env>/<class>`` groups.
 
-        Each class group holds attrs ``n_instances`` and ``seen_ge_<k>`` (fraction of instances with >= k hits).
+        Each class group holds attrs ``n_instances``, ``seen_bins_ge_<k>`` (fraction of instances with >= k bins seen; the
+        coverage objective) and, if present, ``seen_hits_ge_<k>`` (>= k hits in total; files before 2026-11-19 stored
+        this rule as ``seen_ge_<k>``); reported only: ``seen_bins_ge_<k>_bin_hits_ge_<m>`` (bins needing >= m hits) and
+        ``bin_fraction_hits_ge_<m>`` (mean fraction of an instance's bins with >= m hits).
         """
         with h5.File(self.datafile_path, "a") as file:
             root = file.require_group("instance_coverage")
@@ -277,7 +305,14 @@ class EvaluationDataLogger:
                     group = env_group.require_group(cls)
                     group.attrs["n_instances"] = stats["n_instances"]
                     for k, fraction in stats["seen"].items():
-                        group.attrs[f"seen_ge_{k}"] = fraction
+                        group.attrs[f"seen_bins_ge_{k}"] = fraction
+                    for k, fraction in stats.get("seen_hits", {}).items():
+                        group.attrs[f"seen_hits_ge_{k}"] = fraction
+                    for m, by_k in stats.get("seen_by_bin_hits", {}).items():
+                        for k, fraction in by_k.items():
+                            group.attrs[f"seen_bins_ge_{k}_bin_hits_ge_{m}"] = fraction
+                    for m, fraction in stats.get("bin_fraction", {}).items():
+                        group.attrs[f"bin_fraction_hits_ge_{m}"] = fraction
         return
 
     def save_instance_extent(
