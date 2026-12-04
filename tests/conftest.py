@@ -25,8 +25,14 @@ IMG_H = IMG_W = 4
 Z_NEAR, Z_FAR = 0.1, 2.0
 IDENTITY_QUAT = (0.0, 0.0, 0.0, 1.0)  # (x, y, z, w), the order used by isaaclab.utils.math in Isaac Lab 3
 
-# render id -> class. Render id 0 is background; anything not listed here has no label.
+# render id -> class. Render id 0 is background; anything not listed here has no label. Isaac Sim's render ids are
+# unique across the stage, so env e's ids are offset by ENV_ID_OFFSET * e (render_id(cls, env)).
 RENDER_IDS = {"trunk": 10, "branch": 11, "spur": 12}
+ENV_ID_OFFSET = 1000
+
+
+def render_id(cls: str, env_id: int) -> int:
+    return RENDER_IDS[cls] + ENV_ID_OFFSET * env_id
 
 
 def prim_paths(env_id: int) -> dict[str, str]:
@@ -96,9 +102,14 @@ def write_capture(
     forward_axis: np.ndarray = np.array([0.0, 0.0, 1.0]),
     tilt_axis: np.ndarray = np.array([1.0, 0.0, 0.0]),
     convention: str = "ros",
+    max_incidence_deg: float = 45.0,
 ) -> str:
     """
-    Write a capture h5 with the same layout as CaptureDataLogger.
+    Write a capture h5 with the same layout as CaptureDataLogger: raw images and capture-time ``deltas``.
+
+    The deltas are written straight from the ``Pixel`` specs (a pixel counts if it is labelled, within
+    [Z_NEAR, Z_FAR) and at most ``max_incidence_deg`` oblique), not from the rendered arrays, so they are an independent
+    ground truth for the binning code under test.
 
     :param pixels: pixels[env][pose] is the list of non-background pixels for that capture (at most IMG_H * IMG_W).
     :param eef_positions: (n_envs, n_poses, 3) EEF positions; defaults to poses spaced 1 cm apart along x.
@@ -115,6 +126,8 @@ def write_capture(
     rgb, depth, normals, instance = (
         rgb.reshape(shape + (3,)), depth.reshape(shape), normals.reshape(shape + (3,)), instance.reshape(shape)
     )
+    offsets = (np.arange(n_envs) * ENV_ID_OFFSET)[:, None, None, None]
+    instance = np.where(instance > 0, instance + offsets, instance)  # stage-unique render ids, as in Isaac Sim
 
     if eef_positions is None:
         eef_positions = np.zeros((n_envs, n_poses, 3), np.float32)
@@ -131,7 +144,7 @@ def write_capture(
             labels.attrs["0"] = "BACKGROUND"
             for cls, path_ in prim_paths(e).items():
                 tree.attrs[path_] = CUSTOM_IDS[cls]
-                labels.attrs[str(RENDER_IDS[cls])] = path_
+                labels.attrs[str(render_id(cls, e))] = path_
         g = f.require_group("sensors/cam0")
         g.attrs.update({"height": IMG_H, "width": IMG_W, "z_near": Z_NEAR, "z_far": Z_FAR})
         g.attrs["pose_w_convention"] = convention
@@ -140,7 +153,36 @@ def write_capture(
         g.create_dataset("depth", data=depth)
         g.create_dataset("normals", data=normals)
         g.create_dataset("instance_segmentation", data=instance)
+        _write_spec_deltas(f, pixels, max_incidence_deg)
     return path
+
+
+def _write_spec_deltas(f: h5py.File, pixels: list[list[list[Pixel]]], max_incidence_deg: float) -> None:
+    """``deltas/`` (CaptureDataLogger layout, one sensor) from the pixel specs."""
+    group = f.require_group("deltas")
+    group.attrs.update({"max_incidence_deg": max_incidence_deg, "n_length_bins": N_LENGTH_BINS,
+                        "n_theta_bins": N_THETA_BINS, "pose_w_convention": "ros"})  # fmt: skip
+    group.attrs["sensor_names"] = np.array(["cam0"], dtype=h5py.string_dtype())
+    for e, env_pixels in enumerate(pixels):
+        rows, offsets = [], [0]
+        for pose_pixels in env_pixels:
+            counts = {}
+            for px in pose_pixels:
+                if px.cls is None or not (Z_NEAR <= px.depth < Z_FAR) or px.incidence_deg > max_incidence_deg:
+                    continue
+                key = (CUSTOM_IDS[px.cls], px.length_bin, px.theta_bin)
+                counts[key] = counts.get(key, 0) + 1
+            rows += [(*key, 0, n) for key, n in sorted(counts.items())]  # (instance, length, theta, sensor, count)
+            offsets.append(len(rows))
+        table = np.array(rows, dtype=np.int64).reshape(-1, 5)
+        env_group = group.require_group(f"env_{e}")
+        for i, (name, dtype) in enumerate(
+            [("instance_idx", np.int16), ("length_bin", np.uint8), ("theta_bin", np.uint8), ("sensor_idx", np.uint8),
+             ("count", np.uint32)]
+        ):  # fmt: skip
+            env_group.create_dataset(name, data=table[:, i].astype(dtype))
+        env_group.create_dataset("pose_offsets", data=np.array(offsets, dtype=np.int64))
+    return
 
 
 def make_evaluator(path: str, n_envs: int, **obs_kwargs) -> "nbv.NBVEvaluator":

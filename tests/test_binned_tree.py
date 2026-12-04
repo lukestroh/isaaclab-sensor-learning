@@ -20,12 +20,14 @@ def test_uv_image_encoding(uv_rgb):
     assert uv_rgb[:, 256, 1].min() == 0 and uv_rgb[:, 256, 1].max() == 255
     assert np.all(np.diff(uv_rgb[512, :, 0].astype(int)) >= 0)  # R increases left -> right
     assert np.all(np.diff(uv_rgb[:, 256, 1].astype(int)) >= 0)  # G increases top -> bottom
+    return
 
 
 def test_bin_center_colors_round_trip(tree, uv_rgb):
     bins = [(l, t) for l in range(N_LENGTH_BINS) for t in range(N_THETA_BINS)]
     colors = torch.tensor(np.stack([bin_color(uv_rgb, l, t) for l, t in bins]))
     assert tree.uv_color_to_bin(colors).tolist() == [list(b) for b in bins]
+    return
 
 
 def test_decoding_every_pixel_of_uv_png_matches_its_region(tree, uv_rgb):
@@ -36,6 +38,7 @@ def test_decoding_every_pixel_of_uv_png_matches_its_region(tree, uv_rgb):
     decoded = tree.uv_color_to_bin(torch.tensor(uv_rgb)).numpy()
     assert np.abs(decoded - expected).max() <= 1
     assert (decoded == expected).all(-1).mean() > 0.8
+    return
 
 
 def test_full_range_reachable(tree):
@@ -45,6 +48,7 @@ def test_full_range_reachable(tree):
     bins = tree.uv_color_to_bin(colors)
     assert set(bins[:, 0].tolist()) == set(range(N_LENGTH_BINS))
     assert set(bins[:, 1].tolist()) == set(range(N_THETA_BINS))
+    return
 
 
 def test_uint8_float_and_rgba_inputs_agree(tree, uv_rgb):
@@ -54,8 +58,10 @@ def test_uint8_float_and_rgba_inputs_agree(tree, uv_rgb):
     as_rgba = torch.cat([as_uint8, torch.tensor([255], dtype=torch.uint8)])
     for c in (as_uint8, as_float, as_rgba):
         assert tree.uv_color_to_bin(c[None]).tolist() == [[13, 30]]
+    return
 
 
 def test_dark_float_colors_are_not_rescaled(tree):
     """Colors are always 0-255. A dark patch (all values <= 1) must not be mistaken for normalized [0, 1] input."""
     assert tree.uv_color_to_bin(torch.tensor([[1.0, 1.0, 0.0]])).tolist() == [[0, 0]]
+    return
