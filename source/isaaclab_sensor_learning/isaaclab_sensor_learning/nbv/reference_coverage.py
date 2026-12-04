@@ -19,6 +19,7 @@ class ReferenceCoverageTracker:
         self.time_to_reference = np.full(n_envs, np.nan)  # s (NBV time); NaN until reached
         self.path_to_reference = np.full(n_envs, np.nan)  # m; NaN until reached
         self._last_pos = None
+        return
 
     @property
     def reached(self) -> np.ndarray:
@@ -40,6 +41,7 @@ class ReferenceCoverageTracker:
             if np.isnan(self.time_to_reference[env_id]) and value >= self.reference_coverage:
                 self.time_to_reference[env_id] = t
                 self.path_to_reference[env_id] = self.path_length[env_id]
+        return
 
     def summary(self) -> list[dict]:
         """One row per env (NaN -> None so it serializes to JSON null)."""

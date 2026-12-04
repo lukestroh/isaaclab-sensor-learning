@@ -8,9 +8,9 @@ import torch
 from isaaclab.utils import math as math_utils
 from isaaclab_sensor_learning.utils import h5py_utils
 from isaaclab_sensor_learning.nbv import coverage_metrics
+from isaaclab_sensor_learning.nbv.render_ids import RenderIdTable
 from isaaclab_sensor_learning.nbv.coverage_metrics import INSTANCE_CLASSES, CoverageConfig, instance_class  # noqa: F401
 
-_SKIP_INSTANCE_LABELS = {"BACKGROUND", "UNLABELLED"}
 
 # Optical axis of a stored sensor pose_w quaternion, by camera convention (the sensor group's "pose_w_convention"
 # attr): (rotation-matrix column, sign).
@@ -52,8 +52,6 @@ def valid_pixel_mask(
 class ObservationConfig:
     max_incidence_angle: float = 45.0  # degrees
     pose_search_radius: float = 0.5  # radius for finding neighboring poses
-    candidate_batch_size: int = 16  # max candidate poses read from disk / held in VRAM at once
-    cache_pose_deltas: bool = True  # cache each candidate's sparse bin delta so it is only read from disk once
 
 
 @dataclass
@@ -70,9 +68,10 @@ class GainConfig:
     )
 
 
-class BinnedTree:
+class BinLayout:
     """
-    Per-env bin counts of shape (n_instances, n_length_bins, n_theta_bins).
+    Bin geometry shared by live counts, capture-time pose deltas and scoring: every (env, instance, length_bin,
+    theta_bin) gets one flat integer index (env-major, then instance, length, theta).
 
     Tree parts are textured with ``uv.png``: R encodes the theta (around) coordinate and G the length (along)
     coordinate, both 0-255 across the full UV range, with B = 0. A pixel's bin is read straight from its color.
@@ -87,18 +86,32 @@ class BinnedTree:
         device: str = "cuda:0",
     ):
         self.device = device
+        self.n_envs = n_envs
         self.n_length_bins = n_length_bins
         self.n_theta_bins = n_theta_bins
         self.unique_instances = unique_instances
-        self.bin_counts = {
-            f"env_{i}": torch.zeros(
-                (_n_custom_ids(unique_instances[f"env_{i}"]), self.n_length_bins, self.n_theta_bins),
-                dtype=torch.int32,
-                device=self.device,
-            )
-            for i in range(n_envs)
-        }
+        self.n_instances = [_n_custom_ids(unique_instances[f"env_{i}"]) for i in range(n_envs)]
+        env_sizes = [n * n_length_bins * n_theta_bins for n in self.n_instances]
+        self._offsets = np.concatenate([[0], np.cumsum(env_sizes)]).astype(np.int64)  # (n_envs + 1,) on the CPU
+        self.env_offsets = torch.tensor(self._offsets[:-1], dtype=torch.int64, device=device)  # start of each env
+        self.n_flat = int(self._offsets[-1])
         return
+
+    def flat_index(
+        self, env_idx: torch.Tensor, instance_idx: torch.Tensor, length_bin: torch.Tensor, theta_bin: torch.Tensor
+    ) -> torch.Tensor:
+        """Flat index of each (env, instance, length_bin, theta_bin); all inputs int64, same shape."""
+        local = (instance_idx * self.n_length_bins + length_bin) * self.n_theta_bins + theta_bin
+        return self.env_offsets[env_idx] + local
+
+    def unflatten(self, flat_idx: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Inverse of ``flat_index``: (env_idx, instance_idx, length_bin, theta_bin) of each flat index."""
+        env_idx = torch.searchsorted(self.env_offsets, flat_idx, right=True) - 1
+        local = flat_idx - self.env_offsets[env_idx]
+        theta_bin = local % self.n_theta_bins
+        length_bin = (local // self.n_theta_bins) % self.n_length_bins
+        instance_idx = local // (self.n_theta_bins * self.n_length_bins)
+        return env_idx, instance_idx, length_bin, theta_bin
 
     def uv_color_to_bin(self, uv_colors: torch.Tensor) -> torch.Tensor:
         """
@@ -113,6 +126,59 @@ class BinnedTree:
         theta = ((rgb[..., 0] + 0.5) * (self.n_theta_bins / 256.0)).long().clamp(0, self.n_theta_bins - 1)
         length = ((rgb[..., 1] + 0.5) * (self.n_length_bins / 256.0)).long().clamp(0, self.n_length_bins - 1)
         return torch.stack((length, theta), dim=-1)
+
+
+class BinnedTree(BinLayout):
+    """
+    Per-env bin counts of shape (n_instances, n_length_bins, n_theta_bins), on top of ``BinLayout``.
+
+    All envs share one flat int32 buffer, ``flat_counts``, indexed by ``flat_index``; ``bin_counts[env_key]`` is a
+    view into it, so updating a view in place updates the buffer (never assign a new tensor to
+    ``bin_counts[env_key]``), and all envs can be updated with one scatter.
+    """
+
+    def __init__(
+        self,
+        n_envs: int,
+        unique_instances: dict,
+        n_length_bins: int = 20,
+        n_theta_bins: int = 36,
+        device: str = "cuda:0",
+    ):
+        super().__init__(n_envs, unique_instances, n_length_bins, n_theta_bins, device)
+        self.flat_counts = torch.zeros(self.n_flat, dtype=torch.int32, device=device)
+        offsets = self._offsets
+        self.bin_counts = {
+            f"env_{i}": self.flat_counts[offsets[i] : offsets[i + 1]].view(n, n_length_bins, n_theta_bins)
+            for i, n in enumerate(self.n_instances)
+        }
+        return
+
+
+def frame_bin_keys(
+    layout: BinLayout,
+    render_ids: RenderIdTable,
+    valid_mask: torch.Tensor,
+    instance: torch.Tensor,
+    uv_color: torch.Tensor,
+    env_mask: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """
+    Flat bin index (``BinLayout.flat_index``) of every counted pixel of one sensor's frame, all envs at once. Used
+    by live binning and by capture-time pose deltas, so the two bin identically.
+
+    :param valid_mask: (E, H, W) bool, from ``valid_pixel_mask``.
+    :param instance: (E, H, W) render ids (any numeric dtype; converted to int64).
+    :param uv_color: (E, H, W, >= 3) UV colors.
+    :param env_mask: (E,) bool, envs to bin; None bins all.
+    :return: (N,) int64 flat indices of the valid pixels; -1 where a pixel maps to no tree part (callers filter).
+    """
+    valid = valid_mask if env_mask is None else valid_mask & env_mask[:, None, None]
+    env_idx = torch.arange(valid.shape[0], device=valid.device)[:, None, None].expand_as(valid)[valid]
+    custom = render_ids.lookup(instance[valid].to(torch.int64), env_idx)
+    bins = layout.uv_color_to_bin(uv_color[valid])
+    keys = layout.flat_index(env_idx, custom.clamp(min=0), bins[:, 0], bins[:, 1])
+    return torch.where(custom >= 0, keys, torch.full_like(keys, -1))
 
 
 def _n_custom_ids(prim_path_to_custom_id: dict) -> int:
@@ -152,8 +218,9 @@ class NBVEvaluator:
     """
     Greedy next-best-view evaluator over pre-captured poses.
 
-    Pose/tree metadata is loaded eagerly. Sensor images stay on disk and are only read for the candidate
-    poses being scored, ``ObservationConfig.candidate_batch_size`` poses at a time.
+    Captured poses come as capture-time pose deltas (``deltas/`` in the capture file, written by
+    ``CaptureDataLogger``), loaded into memory once and scored in a batch; raw images are not needed. The old
+    lazy-loading process that binned raw images on demand is kept, frozen, in ``nbv_old.py``.
     """
 
     def __init__(
@@ -171,9 +238,9 @@ class NBVEvaluator:
         self.gain_config = gain_config
         self.coverage_config = coverage_config if coverage_config is not None else CoverageConfig()
 
-        # Kept open for the lifetime of the evaluator; call close() when done.
-        self.h5_file = h5.File(trial_data_path, "r")
-        trial_data = h5py_utils.h5_to_dict(self.h5_file, attrs_only=("sensors",))
+        # Everything the evaluator needs is read once here; the file is not kept open.
+        with h5.File(trial_data_path, "r") as h5_file:
+            trial_data = h5py_utils.h5_to_dict(h5_file, attrs_only=("sensors",))
         self.sensor_attrs = {name: group["attrs"] for name, group in trial_data["sensors"].items()}
         self.poses = torch.tensor(
             trial_data["poses"]["actual_poses"]["eef_poses"], dtype=torch.float32, device=self.device
@@ -183,8 +250,6 @@ class NBVEvaluator:
         ).to(device=self.device)
 
         self.prim_path_to_custom_id = {f"env_{i}": {} for i in range(self.n_envs)}
-        self.render_id_to_prim_path = {f"env_{i}": {} for i in range(self.n_envs)}
-        self.h5_render_id_lut = {}
         self.instance_semantic_weight = {}
         self.instance_class_ids = {}
 
@@ -198,59 +263,98 @@ class NBVEvaluator:
                     continue
                 self.prim_path_to_custom_id[env_key][str(inst_key)] = _as_int(inst_id)
 
-            instance_labels = tree_group.get("instance_labels", {})
-            instance_label_attrs = (
-                instance_labels.get("attrs", instance_labels) if isinstance(instance_labels, dict) else {}
-            )
-            for render_id, prim_path in instance_label_attrs.items():
-                try:
-                    self.render_id_to_prim_path[env_key][_as_int(render_id)] = str(prim_path)
-                except (TypeError, ValueError):
-                    continue
-
-            self.h5_render_id_lut[env_key] = self._build_render_id_lut(
-                env_idx=i, render_id_to_prim_path=self.render_id_to_prim_path[env_key]
-            )
             self.instance_semantic_weight[env_key] = self._build_instance_semantic_weights(env_key)
             self.instance_class_ids[env_key] = coverage_metrics.class_ids_from_prim_map(
                 self.prim_path_to_custom_id[env_key], device=self.device
             )
 
+        # Table 2 for this run's live NBV loop (render ids are only stable within one launch). Stored poses need no
+        # render ids: their deltas were binned at capture time, with the capture's own render ids.
+        self.live_render_ids = RenderIdTable(self.prim_path_to_custom_id, device=self.device)
+
         self.binned_tree = BinnedTree(
             unique_instances=self.prim_path_to_custom_id, n_envs=self.n_envs, device=self.device
         )
 
-        # (env_id, pose_id) -> sparse bin-count delta summed over all sensors. Captured data is static,
-        # so a candidate's delta never changes; only its score (which depends on live counts) does.
-        self._pose_delta_cache: dict[tuple[int, int], torch.Tensor] = {}
+        # every captured pose's predicted delta, in memory (see _load_pose_deltas)
+        self._load_pose_deltas(trial_data["deltas"], n_poses=self.poses.shape[1])
         # last seen Camera.frame per sensor, so live binning only counts freshly rendered frames
         self._last_frames: dict[str, torch.Tensor] = {}
+        # optional LapTimer (scripts/utils/profiling.py), set by the caller with --profile; laps sub-steps of scoring
+        self.timer = None
         return
 
     def close(self) -> None:
-        self.h5_file.close()
+        """Nothing to release (the capture file is read in ``__init__``); kept for the context-manager API."""
+        return
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         self.close()
+        return
 
     def _semantic_weight_from_prim_path(self, prim_path: str) -> float:
         """Map a tree prim path to its class gain (see ``instance_class``); unknown classes get 1.0."""
         cls = instance_class(prim_path)
         return float(self.gain_config.branch_gains[cls]) if cls in self.gain_config.branch_gains else 1.0
 
-    def instance_coverage(self, min_hits: tuple[int, ...] | None = None) -> dict[str, dict[str, dict]]:
+    def reset_observations(self) -> None:
         """
-        Instance detection from the live bin counts (``coverage_metrics.instance_coverage``), per env.
+        Forget every live observation: zero the bin counts (all envs) and the per-sensor frame counters, so the next
+        ``update_bin_count_scores_from_observation`` starts as on a fresh evaluator. Capture data (poses, pose
+        deltas) and the render-id table (a lookup, not counts) are kept. Used between the S baseline and NBV.
+        """
+        self.binned_tree.flat_counts.zero_()  # bin_counts are views of it
+        self._last_frames.clear()
+        return
 
-        :param min_hits: hit thresholds; defaults to ``coverage_config.instance_min_hits``.
-        :return: ``{env_key: {cls: {"n_instances": int, "seen": {k: fraction}}}}``.
+    def instance_coverage(
+        self, min_bins: tuple[int, ...] | None = None, with_hits: bool = True
+    ) -> dict[str, dict[str, dict]]:
         """
-        min_hits = tuple(self.coverage_config.instance_min_hits if min_hits is None else min_hits)
+        Instance detection from the live bin counts, per env: ``"seen"`` (the coverage objective,
+        ``coverage_metrics.instance_coverage_bins``: >= k bins with >= ``bin_min_hits`` hits each) and, for comparison
+        with earlier runs, ``"seen_hits"`` (``coverage_metrics.instance_coverage``: >= k hits in total, at
+        ``coverage_config.instance_min_hits``).
+
+        Reported alongside (with ``with_hits``), at each per-bin hit threshold m in ``report_bin_min_hits``:
+        ``"seen_by_bin_hits"`` ({m: {k: fraction}}, the same detection with bins needing >= m hits) and
+        ``"bin_fraction"`` ({m: mean fraction of an instance's bins with >= m hits}).
+
+        :param min_bins: bin thresholds; defaults to ``coverage_config.instance_min_bins``.
+        :param with_hits: also compute the reported extras (skip them for per-step checks that only need ``"seen"``).
+        :return: ``{env_key: {cls: {"n_instances": int, "seen": {k: fraction}, ...}}}``.
+        """
+        cfg = self.coverage_config
+        min_bins = tuple(cfg.instance_min_bins if min_bins is None else min_bins)
+        coverage = {}
+        for env_key, counts in self.binned_tree.bin_counts.items():
+            class_ids = self.instance_class_ids[env_key]
+            by_bins = coverage_metrics.instance_coverage_bins(counts, class_ids, min_bins, cfg.bin_min_hits)
+            if not with_hits:
+                coverage[env_key] = by_bins
+                continue
+            by_hits = coverage_metrics.instance_coverage(counts, class_ids, tuple(cfg.instance_min_hits))
+            by_m = {m: coverage_metrics.instance_coverage_bins(counts, class_ids, min_bins, m)
+                    for m in cfg.report_bin_min_hits}  # fmt: skip
+            fractions = coverage_metrics.bin_fraction(counts, class_ids, tuple(cfg.report_bin_min_hits))
+            coverage[env_key] = {
+                cls: {**stats, "seen_hits": by_hits[cls]["seen"],
+                      "seen_by_bin_hits": {m: by_m[m][cls]["seen"] for m in by_m}, "bin_fraction": fractions[cls]}
+                for cls, stats in by_bins.items()
+            }  # fmt: skip
+        return coverage
+
+    def tree_bin_fraction(self, min_hits: int) -> dict[int, float]:
+        """
+        Per env id: the fraction of the whole tree's bins (every instance, n_instances x L x T, class-agnostic) with
+        >= ``min_hits`` hits, from the live counts; the "total" of ``coverage_metrics.bin_fraction``. What the NSGA
+        objectives measure.
+        """
         return {
-            env_key: coverage_metrics.instance_coverage(counts, self.instance_class_ids[env_key], min_hits)
+            int(env_key.split("_")[-1]): float((counts >= min_hits).float().mean())
             for env_key, counts in self.binned_tree.bin_counts.items()
         }
 
@@ -283,37 +387,6 @@ class NBVEvaluator:
             weights[int(custom_id)] = self._semantic_weight_from_prim_path(prim_path)
         return weights
 
-    def _build_render_id_lut(self, env_idx: int, render_id_to_prim_path: dict) -> torch.Tensor:
-        """
-        Build a 1D LUT mapping Isaac Sim render instance IDs to custom bin-row ids.
-
-        Entries are -1 for BACKGROUND, UNLABELLED, other-env prims, and unknown paths.
-        """
-        env_prefix = f"/World/envs/env_{env_idx}/"
-        prim_to_custom = self.prim_path_to_custom_id[f"env_{env_idx}"]
-        render_ids = []
-        custom_ids = []
-        for raw_id, prim_path in render_id_to_prim_path.items():
-            label = str(prim_path)
-            if label.upper() in _SKIP_INSTANCE_LABELS:
-                continue
-            if env_prefix not in label:
-                continue
-            custom_id = prim_to_custom.get(label)
-            if custom_id is None:
-                continue
-            render_ids.append(_as_int(raw_id))
-            custom_ids.append(int(custom_id))
-
-        if len(render_ids) == 0:
-            return torch.full((1,), -1, dtype=torch.int64, device=self.device)
-
-        lut = torch.full((max(render_ids) + 1,), -1, dtype=torch.int64, device=self.device)
-        lut[torch.tensor(render_ids, dtype=torch.int64, device=self.device)] = torch.tensor(
-            custom_ids, dtype=torch.int64, device=self.device
-        )
-        return lut
-
     def _filter_pose_candidates(
         self, env_ids: torch.Tensor, closest_idxs: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -331,135 +404,74 @@ class NBVEvaluator:
         filtered = filtered[torch.isin(filtered[:, 0], env_ids)]
         return env_ids, filtered
 
-    def _load_masked_sensor_batch(self, sensor_name: str, env_id: int, pose_ids: np.ndarray) -> dict:
+    def _load_pose_deltas(self, deltas: dict, n_poses: int) -> None:
         """
-        Read one sensor's captured data for a batch of poses in one env and mask out invalid pixels.
+        Load the capture-time pose deltas (``deltas/env_<i>``, see ``CaptureDataLogger._setup_pose_deltas``) into the
+        scoring form, summed over sensors: per env, flat bin indices (n,) int64 into ``binned_tree.flat_counts``,
+        [count, class weight] (2, n) float32, and ``pose_offsets`` (n_poses + 1,) so pose p is rows
+        ``[offsets[p], offsets[p + 1])``, sorted by flat index.
 
-        Pixel validity is ``valid_pixel_mask`` (the same mask live binning uses).
-
-        :param pose_ids: Sorted, unique pose indices (required by h5py fancy indexing).
-        :return: Dict with "uv_color" (B, H, W, 3), "instance_segmentation" (B, H, W), and "valid_mask" (B, H, W).
+        The pixel mask was applied at capture; its settings must match this evaluator's (live binning uses them too).
         """
-        group = self.h5_file[f"sensors/{sensor_name}"]
-        attrs = self.sensor_attrs[sensor_name]
-        data = {
-            key: torch.from_numpy(group[key][env_id, pose_ids]).to(device=self.device)
-            for key in ("pose_w", _UV_COLOR_KEY, "depth", "normals", "instance_segmentation")
-        }
-        valid_mask = valid_pixel_mask(
-            depth=data["depth"],
-            normals=data["normals"],
-            sensor_quat=data["pose_w"][:, 3:7],
-            z_near=attrs["z_near"],
-            z_far=attrs["z_far"],
-            max_incidence_deg=self.observation_config.max_incidence_angle,
-            convention=str(attrs["pose_w_convention"]),
-        )
-        return {
-            "uv_color": data[_UV_COLOR_KEY][..., :3],
-            "instance_segmentation": data["instance_segmentation"],
-            "valid_mask": valid_mask,
-        }
+        attrs = deltas["attrs"]
+        tree = self.binned_tree
+        if float(attrs["max_incidence_deg"]) != float(self.observation_config.max_incidence_angle):
+            raise ValueError(
+                f"capture deltas were masked at {float(attrs['max_incidence_deg'])} deg incidence, but "
+                f"ObservationConfig.max_incidence_angle is {self.observation_config.max_incidence_angle}: predicted and "
+                "live binning would disagree"
+            )
+        if (int(attrs["n_length_bins"]), int(attrs["n_theta_bins"])) != (tree.n_length_bins, tree.n_theta_bins):
+            raise ValueError(
+                f"capture deltas use {int(attrs['n_length_bins'])} x {int(attrs['n_theta_bins'])} bins, "
+                f"the evaluator {tree.n_length_bins} x {tree.n_theta_bins}"
+            )
 
-    def _compute_pose_deltas(self, env_id: int, pose_ids: np.ndarray) -> list[torch.Tensor]:
-        """
-        Compute the predicted bin-count delta (summed over sensors) for each pose, reading from disk in batches.
+        self._delta_flat, self._delta_values, self._delta_offsets = {}, {}, {}
+        for env_id in range(self.n_envs):
+            group = deltas[f"env_{env_id}"]
+            offsets = np.asarray(group["pose_offsets"], dtype=np.int64)
+            if offsets.shape != (n_poses + 1,):
+                raise ValueError(f"env_{env_id}: pose_offsets has shape {offsets.shape}, expected ({n_poses + 1},)")
+            rows = {k: torch.from_numpy(np.asarray(group[k]).astype(np.int64)).to(self.device)
+                    for k in ("instance_idx", "length_bin", "theta_bin", "count")}  # fmt: skip
+            pose_of_row = torch.repeat_interleave(
+                torch.arange(n_poses, device=self.device), torch.from_numpy(np.diff(offsets)).to(self.device)
+            )
+            flat = tree.flat_index(
+                torch.full_like(rows["instance_idx"], env_id), rows["instance_idx"], rows["length_bin"], rows["theta_bin"]
+            )
+            # sum the sensors' rows of each (pose, bin); unique() also sorts by pose, then flat index
+            keys, inverse = torch.unique(pose_of_row * tree.n_flat + flat, return_inverse=True)
+            counts = torch.zeros(keys.shape[0], dtype=torch.int64, device=self.device).index_add_(0, inverse, rows["count"])
+            pose, flat = keys // tree.n_flat, keys % tree.n_flat
+            instance_idx = tree.unflatten(flat)[1]
+            weights = self.instance_semantic_weight[f"env_{env_id}"][instance_idx]
+            self._delta_flat[env_id] = flat
+            self._delta_values[env_id] = torch.stack((counts.to(torch.float32), weights.to(torch.float32)))
+            self._delta_offsets[env_id] = torch.searchsorted(pose, torch.arange(n_poses + 1, device=self.device)).cpu().numpy()
+        return
 
-        :param pose_ids: Sorted, unique pose indices for ``env_id``.
-        :return: One sparse (n_instances, n_length_bins, n_theta_bins) delta per pose, in ``pose_ids`` order.
-        """
-        env_key = f"env_{env_id}"
-        render_id_lut = self.h5_render_id_lut[env_key]
-        live_counts = self.binned_tree.bin_counts[env_key]
-        batch_size = self.observation_config.candidate_batch_size
-
-        pose_deltas = []
-        for start in range(0, len(pose_ids), batch_size):
-            batch_pose_ids = pose_ids[start : start + batch_size]
-            sensor_batches = [
-                self._load_masked_sensor_batch(sensor_name, env_id, batch_pose_ids)
-                for sensor_name in self.sensor_attrs
-            ]
-            for local_idx in range(len(batch_pose_ids)):
-                pose_delta = torch.zeros_like(live_counts)
-                for sensor_batch in sensor_batches:
-                    self._accumulate_pose_delta_from_sensor(
-                        pose_delta=pose_delta,
-                        sensor_data=sensor_batch,
-                        observation_idx=local_idx,
-                        render_id_lut=render_id_lut,
-                    )
-                pose_deltas.append(pose_delta.to_sparse().coalesce())
-        return pose_deltas
+    def _get_pose_rows(self, env_id: int, pose_ids: np.ndarray) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Scoring rows of each pose in ``pose_ids``: (flat bin indices (n,), [count, class weight] (2, n)) views."""
+        offsets, flat, values = self._delta_offsets[env_id], self._delta_flat[env_id], self._delta_values[env_id]
+        return [(flat[offsets[p] : offsets[p + 1]], values[:, offsets[p] : offsets[p + 1]]) for p in pose_ids]
 
     def _get_pose_deltas(self, env_id: int, pose_ids: np.ndarray) -> list[torch.Tensor]:
-        """Return pose deltas for ``pose_ids``, only reading poses that are not already cached."""
-        if not self.observation_config.cache_pose_deltas:
-            return self._compute_pose_deltas(env_id, pose_ids)
-
-        missing = np.array([p for p in pose_ids if (env_id, int(p)) not in self._pose_delta_cache], dtype=np.int64)
-        if missing.size > 0:
-            for pose_id, pose_delta in zip(missing, self._compute_pose_deltas(env_id, missing)):
-                self._pose_delta_cache[(env_id, int(pose_id))] = pose_delta
-        return [self._pose_delta_cache[(env_id, int(p))] for p in pose_ids]
-
-    def _map_render_ids_to_custom_ids(self, render_ids: torch.Tensor, render_id_lut: torch.Tensor) -> torch.Tensor:
-        """Vectorized map from Isaac Sim instance IDs to custom bin-row ids. Unmapped values are -1.
-        TODO: make sure this is working correctly."""
-        mapped = torch.full_like(render_ids, -1)
-        in_range = (render_ids >= 0) & (render_ids < render_id_lut.numel())
-        if torch.any(in_range):
-            mapped[in_range] = render_id_lut[render_ids[in_range]]
-        return mapped
-
-    def _accumulate_pose_delta_from_sensor(
-        self, pose_delta: torch.Tensor, sensor_data: dict, observation_idx: int, render_id_lut: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """
-        Accumulate bin counts from one sensor for one candidate pose into pose_delta.
-
-        Does not mutate live ``bin_counts``. Render instance IDs are mapped through
-        ``render_id_lut`` (render id -> custom id) before indexing bins.
-
-        :param pose_delta: Dense count updates for one environment, shape (n_instances, n_length_bins, n_theta_bins).
-        :param sensor_data: Dictionary with "uv_color", "instance_segmentation", and "valid_mask" batches.
-        :param observation_idx: Observation index inside the provided sensor batch.
-        :param render_id_lut: 1D tensor mapping render instance IDs to custom ids.
-        :return: Tuple of (instance_indices, length_bin_indices, theta_bin_indices) for touched bins.
-        """
-        instance_pose = sensor_data["instance_segmentation"][observation_idx].to(dtype=torch.int64)
-        valid_pose = sensor_data["valid_mask"][observation_idx]
-        bin_pose = self.binned_tree.uv_color_to_bin(sensor_data["uv_color"][observation_idx])
-
-        valid = valid_pose.reshape(-1)
-        flat_bin_l = bin_pose[..., 0].reshape(-1)
-        flat_bin_t = bin_pose[..., 1].reshape(-1)
-        flat_instance = instance_pose.reshape(-1)
-
-        if not torch.any(valid):
-            empty = torch.empty((0,), dtype=torch.int64, device=self.device)
-            return empty, empty, empty
-
-        mapped_instance_idx = self._map_render_ids_to_custom_ids(flat_instance[valid], render_id_lut)
-        mapped_valid = mapped_instance_idx >= 0
-        if not torch.any(mapped_valid):
-            empty = torch.empty((0,), dtype=torch.int64, device=self.device)
-            return empty, empty, empty
-
-        observed_instance_idxs = mapped_instance_idx[mapped_valid]
-        observed_length_bins = flat_bin_l[valid][mapped_valid]
-        observed_theta_bins = flat_bin_t[valid][mapped_valid]
-
-        pose_delta.index_put_(
-            (
-                observed_instance_idxs,
-                observed_length_bins,
-                observed_theta_bins,
-            ),
-            torch.ones(int(mapped_valid.sum().item()), dtype=pose_delta.dtype, device=self.device),
-            accumulate=True,
-        )
-        return observed_instance_idxs, observed_length_bins, observed_theta_bins
+        """Sparse (n_instances, n_length_bins, n_theta_bins) pose deltas for ``pose_ids`` (rebuilt from the cache)."""
+        shape = self.binned_tree.bin_counts[f"env_{env_id}"].shape
+        deltas = []
+        for flat_idx, values in self._get_pose_rows(env_id, pose_ids):
+            _, instance_idx, length_bin, theta_bin = self.binned_tree.unflatten(flat_idx)
+            deltas.append(
+                torch.sparse_coo_tensor(
+                    torch.stack((instance_idx, length_bin, theta_bin)),
+                    values[0].to(self.binned_tree.flat_counts.dtype),
+                    size=shape,
+                    is_coalesced=True,  # a pose's rows are sorted by flat index and unique
+                )
+            )
+        return deltas
 
     def score_pose_delta(
         self, pose_delta: torch.Tensor, live_counts: torch.Tensor, instance_weights: torch.Tensor
@@ -550,58 +562,67 @@ class NBVEvaluator:
         """
         Score each env's candidate poses against its live bin counts and return the best (env_id, pose_id) pairs.
 
-        Only the candidate poses are read from disk (or the delta cache). Does not mutate live bin state.
-        Envs with no remaining candidates are omitted from the result.
+        All candidates of all envs are scored in one batch: their cached rows are concatenated, every row's gain
+        is computed at once against ``flat_counts``, and each candidate's rows are summed in a padded
+        (n_candidates, max_rows) matrix. A row sum has a fixed order, unlike an atomic scatter-add, so scores do
+        not change between runs. Same score as ``score_pose_delta`` per candidate (up to float rounding).
+
+        Candidate rows come from the in-memory pose deltas. Does not mutate live bin state. Envs with no remaining
+        candidates are omitted; the rest are returned in ``env_ids`` order.
 
         :param return_scores: also return each returned pair's predicted score, shape (N,).
         """
         env_ids, candidates = self._filter_pose_candidates(env_ids, closest_idxs)
+        empty = torch.empty((0, 2), dtype=torch.long, device=self.device)
+        if candidates.numel() == 0:
+            return (empty, torch.empty((0,), dtype=torch.float32, device=self.device)) if return_scores else empty
+        candidates = torch.unique(candidates.to(self.device), dim=0)  # sorted by env, then pose id
 
-        best_pose_by_env, best_scores = [], []
-        for i in env_ids.tolist():
-            pose_ids = torch.unique(candidates[candidates[:, 0] == i, 1]).cpu().numpy()
-            if pose_ids.size == 0:
-                continue
+        # gather every candidate's rows (pose ids on the CPU to slice the per-env delta tables)
+        rows = []
+        cand_list = candidates.tolist()
+        for env_id in sorted({e for e, _ in cand_list}):
+            pose_ids = np.array([p for e, p in cand_list if e == env_id], dtype=np.int64)
+            rows.extend(self._get_pose_rows(env_id, pose_ids))
+        if self.timer is not None:
+            self.timer.lap("gather_pose_rows")
+        lengths = [flat_idx.numel() for flat_idx, _ in rows]
+        n_candidates, max_rows = len(rows), max(lengths)
+        flat_idx = torch.cat([r[0] for r in rows])
+        counts, weights = torch.cat([r[1] for r in rows], dim=1)
 
-            env_key = f"env_{i}"
-            live_counts = self.binned_tree.bin_counts[env_key]
-            instance_weights = self.instance_semantic_weight[env_key]
-            scores = [
-                self.score_pose_delta(pose_delta, live_counts, instance_weights)
-                for pose_delta in self._get_pose_deltas(i, pose_ids)
-            ]
-            # argmax returns the first maximum, so ties go to the lowest pose id
-            best_local = int(np.argmax(scores))
-            best_pose_by_env.append((i, int(pose_ids[best_local])))
-            best_scores.append(scores[best_local])
+        # every row's gain at once (same curve as score_pose_delta)
+        g = self.gain_config
+        projected = self.binned_tree.flat_counts[flat_idx].to(torch.float32) + counts
+        gains = g.saturation_lambda / (1 + torch.exp(g.steepness * (projected - g.n_midpoint))) * weights
 
-        best = (
-            torch.tensor(best_pose_by_env, dtype=torch.long, device=self.device)
-            if best_pose_by_env
-            else torch.empty((0, 2), dtype=torch.long, device=self.device)
+        # per-candidate sums: row k of the padded matrix holds candidate k's gains
+        lengths_t = torch.tensor(lengths, dtype=torch.long, device=self.device)
+        cand_of_row = torch.repeat_interleave(torch.arange(n_candidates, device=self.device), lengths_t)
+        starts = torch.cumsum(lengths_t, dim=0) - lengths_t
+        col = torch.arange(flat_idx.numel(), device=self.device) - starts[cand_of_row]
+        padded = torch.zeros((n_candidates, max_rows), dtype=torch.float32, device=self.device)
+        padded[cand_of_row, col] = gains
+        scores = padded.sum(dim=1)
+
+        # best per env; ties go to the first candidate, i.e. the lowest pose id (candidates are sorted)
+        env_of_cand = candidates[:, 0]
+        best_score = torch.full((self.n_envs,), -torch.inf, device=self.device)
+        best_score = best_score.scatter_reduce(0, env_of_cand, scores, reduce="amax")
+        cand_idx = torch.arange(n_candidates, device=self.device)
+        is_best = scores == best_score[env_of_cand]
+        first_best = torch.full((self.n_envs,), n_candidates, dtype=torch.long, device=self.device)
+        first_best = first_best.scatter_reduce(
+            0, env_of_cand, torch.where(is_best, cand_idx, n_candidates), reduce="amin"
         )
+        picked = first_best[env_ids]
+        picked = picked[picked < n_candidates]  # envs without candidates are omitted
+        best = candidates[picked]
+        if self.timer is not None:
+            self.timer.lap("score_candidates")
         if return_scores:
-            return best, torch.tensor(best_scores, dtype=torch.float32, device=self.device)
+            return best, scores[picked]
         return best
-
-    def _compress_bin_updates(
-        self, instance_idxs: torch.Tensor, length_bins: torch.Tensor, theta_bins: torch.Tensor
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        """
-        Compress sparse bin hits into unique bin triplets with counts.
-
-        :param instance_idxs: Instance indices for observed pixels.
-        :param length_bins: Length-bin indices for observed pixels.
-        :param theta_bins: Theta-bin indices for observed pixels.
-        :return: Tuple of (unique_triplets, counts) where unique_triplets has shape (N, 3).
-        """
-        if instance_idxs.numel() == 0:
-            empty_triplets = torch.empty((0, 3), dtype=torch.int64, device=self.device)
-            empty_counts = torch.empty((0,), dtype=torch.int64, device=self.device)
-            return empty_triplets, empty_counts
-
-        triplets = torch.stack((instance_idxs, length_bins, theta_bins), dim=1)
-        return torch.unique(triplets, dim=0, return_counts=True)
 
     def _observation_torch(self, value) -> torch.Tensor:
         """Return a live observation as a torch tensor without copying Warp storage."""
@@ -666,92 +687,77 @@ class NBVEvaluator:
         self, env_ids: torch.Tensor, observations: dict, frames: dict[str, torch.Tensor] | None = None
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor], dict[str, dict[str, torch.Tensor]]]:
         """
-        Update live bin counts from a batch of observations.
+        Update live bin counts from a batch of observations, all envs and sensors at once.
+
+        Every counted pixel becomes one flat bin index; one ``unique`` gives the per-bin counts for all envs, one
+        ``index_add_`` updates the counts, and one ``bincount`` gives each env's number of newly observed bins.
 
         :param env_ids: Environment IDs for each observation row.
         :param observations: Per-sensor CameraData keyed by sensor name.
         :param frames: Per-sensor ``Camera.frame`` (per-env render counters). Sensors/envs whose counter did not
             advance since the previous call are skipped. None bins every observation (no rate limiting).
-        :return: Tuple of (info_gains, dense_bin_updates_by_env, sparse_bin_updates_by_env).
+        :return: Tuple of (info_gains, pose_deltas_by_env, sparse_bin_updates_by_env). ``info_gains`` has one entry
+            per ``env_ids`` row (bins that went from 0 to > 0); ``pose_deltas_by_env`` holds sparse COO
+            (n_instances, n_length_bins, n_theta_bins) count deltas, like ``_get_pose_deltas``.
         """
         if env_ids.numel() == 0:
             return torch.empty((0,), dtype=torch.float32, device=self.device), {}, {}
 
+        tree = self.binned_tree
         env_ids = env_ids.to(device=self.device).reshape(-1)
-        selected_envs = env_ids.unique().tolist()
+        selected = torch.zeros(self.n_envs, dtype=torch.bool, device=self.device)
+        selected[env_ids] = True
 
-        info_gains = torch.zeros(env_ids.shape[0], dtype=torch.float32, device=self.device)
-        dense_bin_updates_by_env = {}
-        sparse_bin_updates_by_env = {}
-
-        prepared_sensors = {}
-        fresh_by_sensor = {}
+        keys = []
         for sensor_name, sensor_data in observations.items():
-            prepared_sensors[sensor_name] = self._prepare_live_sensor_batch(sensor_name, sensor_data)
-            fresh_by_sensor[sensor_name] = self._fresh_envs(sensor_name, None if frames is None else frames[sensor_name])
-
-        for i in selected_envs:
-            env_key = f"env_{i}"
-            env_mask = env_ids == i
-
-            pose_delta = torch.zeros_like(self.binned_tree.bin_counts[env_key], device=self.device)
-            base_nonzero = (self.binned_tree.bin_counts[env_key] > 0).sum().to(dtype=torch.float32)
-
-            observed_instance_list = []
-            observed_length_list = []
-            observed_theta_list = []
-
-            for sensor_name, sensor_batch in prepared_sensors.items():
-                if sensor_batch is None:
-                    continue
-                fresh = fresh_by_sensor[sensor_name]
-                if fresh is not None and not bool(fresh[i]):
-                    continue
-                env_sensor_data = {
-                    k: (v if k == "id_to_labels" else v[i : i + 1]) for k, v in sensor_batch.items()
-                }
-
-                render_id_lut = self._build_render_id_lut(
-                    env_idx=i, render_id_to_prim_path=env_sensor_data["id_to_labels"]
+            sensor_batch = self._prepare_live_sensor_batch(sensor_name, sensor_data)
+            fresh = self._fresh_envs(sensor_name, None if frames is None else frames[sensor_name])
+            if sensor_batch is None:
+                continue
+            self.live_render_ids.update(sensor_batch["id_to_labels"])  # render ids not seen before, all envs
+            keys.append(
+                frame_bin_keys(
+                    tree,
+                    self.live_render_ids,
+                    sensor_batch["valid_mask"],
+                    sensor_batch["instance_segmentation"],
+                    sensor_batch["uv_color"],
+                    env_mask=selected if fresh is None else selected & fresh,
                 )
-                observed_instance, observed_length, observed_theta = self._accumulate_pose_delta_from_sensor(
-                    pose_delta=pose_delta,
-                    sensor_data=env_sensor_data,
-                    observation_idx=0,
-                    render_id_lut=render_id_lut,
-                )
-                if observed_instance.numel() > 0:
-                    observed_instance_list.append(observed_instance)
-                    observed_length_list.append(observed_length)
-                    observed_theta_list.append(observed_theta)
+            )
+        keys = torch.cat(keys) if keys else torch.empty((0,), dtype=torch.int64, device=self.device)
+        keys = keys[keys >= 0]
 
-            self.binned_tree.bin_counts[env_key] += pose_delta
+        # one pass over all envs: per-bin counts, newly observed bins, in-place update of every env's view
+        flat_bins, counts = torch.unique(keys, return_counts=True)  # sorted, so grouped by env then (inst, l, t)
+        newly_seen = tree.flat_counts[flat_bins] == 0
+        tree.flat_counts.index_add_(0, flat_bins, counts.to(tree.flat_counts.dtype))
+        env_of_bin, instance_idx, length_bin, theta_bin = tree.unflatten(flat_bins)
+        gains = torch.bincount(env_of_bin, weights=newly_seen.to(torch.float32), minlength=self.n_envs)
+        info_gains = gains.to(torch.float32)[env_ids]
 
-            updated_nonzero = (self.binned_tree.bin_counts[env_key] > 0).sum().to(dtype=torch.float32)
-            info_gains[env_mask] = updated_nonzero - base_nonzero
-
-            dense_bin_updates_by_env[env_key] = pose_delta
-
-            if len(observed_instance_list) == 0:
-                sparse_bin_updates_by_env[env_key] = {
-                    "instance_idx": torch.empty((0,), dtype=torch.int64, device=self.device),
-                    "length_bin": torch.empty((0,), dtype=torch.int64, device=self.device),
-                    "theta_bin": torch.empty((0,), dtype=torch.int64, device=self.device),
-                    "count_delta": torch.empty((0,), dtype=torch.int64, device=self.device),
-                }
-            else:
-                all_instance = torch.cat(observed_instance_list)
-                all_length = torch.cat(observed_length_list)
-                all_theta = torch.cat(observed_theta_list)
-                unique_triplets, counts = self._compress_bin_updates(all_instance, all_length, all_theta)
-                sparse_bin_updates_by_env[env_key] = {
-                    "instance_idx": unique_triplets[:, 0],
-                    "length_bin": unique_triplets[:, 1],
-                    "theta_bin": unique_triplets[:, 2],
-                    "count_delta": counts,
-                }
-
-        return info_gains, dense_bin_updates_by_env, sparse_bin_updates_by_env
+        # split into per-env outputs (one sync for the sizes)
+        sizes = torch.bincount(env_of_bin, minlength=self.n_envs).tolist()
+        per_env = zip(*(t.split(sizes) for t in (instance_idx, length_bin, theta_bin, counts)))
+        selected_envs = set(env_ids.tolist())
+        pose_deltas_by_env, sparse_bin_updates_by_env = {}, {}
+        for env_id, (inst, length, theta, count) in enumerate(per_env):
+            if env_id not in selected_envs:
+                continue
+            env_key = f"env_{env_id}"
+            sparse_bin_updates_by_env[env_key] = {
+                "instance_idx": inst,
+                "length_bin": length,
+                "theta_bin": theta,
+                "count_delta": count,
+            }
+            pose_deltas_by_env[env_key] = torch.sparse_coo_tensor(
+                torch.stack((inst, length, theta)),
+                count.to(tree.flat_counts.dtype),
+                size=tree.bin_counts[env_key].shape,
+                is_coalesced=True,  # unique() output: sorted, no duplicates
+            )
+        return info_gains, pose_deltas_by_env, sparse_bin_updates_by_env
 
 
 if __name__ == "__main__":
