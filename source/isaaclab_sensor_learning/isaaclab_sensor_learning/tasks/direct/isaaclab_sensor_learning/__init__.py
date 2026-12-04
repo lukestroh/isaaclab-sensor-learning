@@ -76,3 +76,12 @@ gym.register(
     },
 )
 
+
+# Simulation backends for the NBV evaluation (evaluate_rig.py --physics-backend). Their tasks are registered by the
+# backend packages (newton/, physx/); SensorLearningEnv above is the original env (plain DiffIK, sRGB UV texture).
+from . import newton as _newton, physx as _physx  # noqa: E402
+
+PHYSICS_BACKEND_TASKS = {
+    "newton": _newton.TASK_ID,  # Newton physics + Newton Warp renderer
+    "physx": _physx.TASK_ID,  # PhysX + Isaac RTX
+}
