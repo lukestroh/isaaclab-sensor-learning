@@ -1,0 +1,30 @@
+model: "d435i"
+sensor_type: "tof"
+data_type: "depth"
+mass: 0.072 # kg
+dimensions:
+  shape: box
+  x: 0.090
+  y: 0.025
+  z: 0.025
+depth:
+  hfov: 87
+  vfov: 58
+  z_near: 0.175
+  z_far: 5.00
+  width: 640
+  height: 480
+  sensing_unit_offset: # TODO: https://s3-us-west-2.amazonaws.com/files.seeedstudio.com/products/113990795/document/Intel-RealSense-D400-Series-Datasheet-Oct-2019.pdf
+    x: 0.0
+    y: 0.0
+    z: 0.0
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+data_rate_hz: 30
+resolution: 0.00084 # m
+accuracy: # TODO: https://s3-us-west-2.amazonaws.com/files.seeedstudio.com/products/113990795/document/Intel-RealSense-D400-Series-Datasheet-Oct-2019.pdf
+  pm: 0.0040 # m
+  distance: 1.0 # m
+wavelength: 850 # nm
+cost: 399.00 # USD
