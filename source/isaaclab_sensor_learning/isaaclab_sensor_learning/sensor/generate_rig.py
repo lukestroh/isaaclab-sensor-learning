@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+import os
+
 from isaaclab.renderers import RendererCfg
 from isaaclab_physx.renderers import IsaacRtxRendererCfg, IsaacRtxRendererGlobalSettingsCfg
 from isaaclab.sensors import Camera, CameraCfg, MultiMeshRayCasterCamera, MultiMeshRayCasterCameraCfg
@@ -13,9 +15,13 @@ import isaaclab_sensor_learning.sensor.camera_utils as camera_utils
 import isaaclab_sensor_learning.sensor.lidar_utils as lidar_utils
 import isaaclab_sensor_learning.sensor.rig_utils as rig_utils
 
-import os
 import torch
+from pxr import Sdf
 import pprint as pp
+
+# Camera outputs the pipeline uses. SL_CAMERA_DATA_TYPES (comma-separated) overrides them for benchmarking only
+# (scripts/physx/camera_render_bench.py); evaluate_rig.py needs exactly these.
+CAMERA_DATA_TYPES = os.environ.get("SL_CAMERA_DATA_TYPES", "albedo,depth,normals,instance_segmentation").split(",")
 
 Sensor = Camera | MultiMeshRayCasterCamera
 SensorCfg = CameraCfg | MultiMeshRayCasterCameraCfg
@@ -98,6 +104,10 @@ class RigGenerator:
         """/World/envs/env_1/robot/wrist_3_link/flange"""
         for i, sensor_rig_data in enumerate(sensor_layout["sensors"]):
             sensor_name = sensor_rig_data["name"]
+            if not Sdf.Path.IsValidIdentifier(sensor_name):  # it becomes the camera's prim name
+                raise ValueError(
+                    f"Sensor name {sensor_name!r} is not a valid USD prim name (letters, digits, '_'; no leading digit)"
+                )
             sensor_type = sensor_rig_data["sensor_type"]
             sensor_rig_pose = sensor_layout["poses"][
                 i
@@ -139,7 +149,9 @@ class RigGenerator:
 
                 renderer_cfg = IsaacRtxRendererCfg(
                     global_settings=IsaacRtxRendererGlobalSettingsCfg(
-                        enable_global_illumination=True,
+                        # off: none of the outputs we use (unlit albedo, depth, normals, instance ids) depend on
+                        # lighting, and GI is a large share of the per-camera render cost
+                        enable_global_illumination=False,
                         antialiasing_mode="Off",
                     ),
                     colorize_instance_segmentation=False,
@@ -154,15 +166,11 @@ class RigGenerator:
                         width=depth_sensor_metadata["width"],
                         height=depth_sensor_metadata["height"],
                         # "albedo" (unlit) instead of "rgb": the UV bins are read from texture colors, which lighting
-                        # and tonemapping distort. Without "rgb" the renderer also skips color rendering.
-                        data_types=["albedo", "depth", "normals", "semantic_segmentation", "instance_segmentation"],
+                        # and tonemapping distort. Without "rgb" the renderer also skips color rendering. No semantic
+                        # segmentation: class weights come from instance ids -> prim paths.
+                        data_types=CAMERA_DATA_TYPES,
                         spawn=PinholeCameraCfg.from_intrinsic_matrix(
-                            intrinsic_matrix=camera_utils.get_intrinsic_matrix_from_dfov(
-                                dfov=depth_sensor_metadata["dfov"],
-                                width=depth_sensor_metadata["width"],
-                                height=depth_sensor_metadata["height"],
-                                degrees=True,
-                            )
+                            intrinsic_matrix=camera_utils.get_intrinsic_matrix_from_metadata(depth_sensor_metadata)
                             .flatten()
                             .tolist(),
                             width=depth_sensor_metadata["width"],
