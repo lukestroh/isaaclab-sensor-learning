@@ -21,20 +21,21 @@ from moo import rig_codec as rc
 from moo.run_dir import RunDir
 
 PROGRESS_FIELDS = [
-    "generation", "n_evaluated", "n_feasible", "n_pareto", "hv_normalized", "hypervolume", "best_coverage", "best_rig",
+    "generation", "n_evaluated", "n_feasible", "n_pareto", "hv_normalized", "hypervolume", "best_f1_value", "best_rig",
     "wall_s",
 ]  # fmt: skip
-IDEAL_POINT = (-1.0, 0.0, 0.0)  # best possible objectives: full coverage, zero time, zero cost
+IDEAL_POINT = (-1.0, 0.0)  # best possible objectives [F1, F3]: every bin seen, zero samples per second
 
 
 class CheckpointCallback(Callback):
     """
     :param hv_ref_point: hypervolume reference point (worst corner of objective space), e.g.
-        [0 coverage, 2 x time budget, max rig cost]; only feasible points that dominate it count.
+        [0 bin fraction, max rig samples per second] ([F1, F3]); only feasible points that dominate it count.
 
-    Hypervolume (HV) = volume of objective space dominated by the feasible front, bounded by hv_ref_point. It grows
-    whenever the front improves (more coverage, less time, or lower cost for some trade-off). ``hv_normalized`` divides
-    by the box between IDEAL_POINT and hv_ref_point: the fraction of that box the front dominates, in [0, 1].
+    Hypervolume (HV) = area of objective space dominated by the feasible front, bounded by hv_ref_point. It grows
+    whenever the front improves (a larger bin fraction, or fewer samples per second for some trade-off).
+    ``hv_normalized`` divides by the box between IDEAL_POINT and hv_ref_point: the fraction of that box the front
+    dominates, in [0, 1].
     """
 
     def __init__(self, run_dir: RunDir, space: rc.SearchSpace, hv_ref_point):
@@ -43,10 +44,12 @@ class CheckpointCallback(Callback):
         self.hv_ref_point = np.asarray(hv_ref_point, dtype=float)
         self._start = time.perf_counter()
         self.attach(run_dir)
+        return
 
     def attach(self, run_dir: RunDir) -> None:
         """(Re)attach the run directory (not pickled), e.g. after loading a checkpoint."""
         self.run_dir = run_dir
+        return
 
     def __getstate__(self):
         state = self.__dict__.copy()
@@ -76,7 +79,7 @@ class CheckpointCallback(Callback):
         out = os.path.join(self.run_dir.generation_dir(generation), "population.csv")
         with open(out, "w", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["rig_id", "genome", "F1", "F2", "F3", "CV", "feasible", "pareto", "rank", "crowding"])
+            writer.writerow(["rig_id", "genome", "F1", "F3", "CV", "feasible", "pareto", "rank", "crowding"])
             for i in range(len(pop)):
                 genome = rc.Genome.from_x(X[i], self.space)
                 writer.writerow([
@@ -94,7 +97,7 @@ class CheckpointCallback(Callback):
             "n_pareto": int(front.sum()),
             "hv_normalized": hv / self.hv_box_volume,
             "hypervolume": hv,
-            "best_coverage": float(-F[best, 0]) if best is not None else 0.0,
+            "best_f1_value": float(-F[best, 0]) if best is not None else 0.0,  # -F1: the bin fraction
             "best_rig": best_rig,
             "wall_s": time.perf_counter() - self._start,
         }
@@ -106,7 +109,7 @@ class CheckpointCallback(Callback):
                 writer.writeheader()
             writer.writerow(progress)
         best_text = (
-            f"best coverage {progress['best_coverage']:.3f}: {best_rig} ({self.run_dir.eval_dir(best_rig)})"
+            f"best bin fraction {progress['best_f1_value']:.3f}: {best_rig} ({self.run_dir.eval_dir(best_rig)})"
             if best_rig
             else "no feasible rig yet"
         )
@@ -121,6 +124,7 @@ class CheckpointCallback(Callback):
         with open(tmp, "wb") as f:
             dill.dump(algorithm, f)
         os.replace(tmp, self.run_dir.checkpoint)  # atomic: an interrupted write never corrupts the checkpoint
+        return
 
 
 def load_checkpoint(run_dir: RunDir):

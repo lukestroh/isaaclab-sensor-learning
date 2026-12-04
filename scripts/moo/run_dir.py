@@ -20,10 +20,13 @@ PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."
 RUNS_DIR = os.path.join(PROJECT_DIR, "data", "runs")
 
 INDEX_FIELDS = [
-    "rig_id", "status", "generation", "F1", "F2", "F3", "G_spacing", "G_failed",
-    "n_sensors", "radius", "colatitude", "models", "cost",
+    "rig_id", "status", "generation", "F1", "F3", "G_spacing", "G_failed",
+    "n_sensors", "radius", "colatitude", "models", "cost", "samples_per_s",
+    "bin_fraction_mean", "bin_fraction_std",
     "coverage_mean", "coverage_std", "time_objective_mean", "n_envs_reached_reference", "time_to_reference_mean",
-    "path_length_mean", "path_to_reference_mean", "n_envs", "n_envs_failed", "wall_s", "error",
+    "path_length_mean", "path_to_reference_mean", "n_envs", "n_envs_failed",
+    "baseline_bin_fraction_mean", "baseline_coverage_mean", "baseline_coverage_std", "baseline_time_objective_mean",
+    "baseline_n_envs_reached_reference", "baseline_sim_time_mean", "baseline_n_envs_incomplete", "wall_s", "error",
 ]  # fmt: skip
 
 
@@ -46,6 +49,7 @@ class RunDir:
                 for row in csv.DictReader(f):
                     if row["status"] != "failed":  # retry failures after a restart (OOM, or a bug since fixed)
                         self._rows[row["rig_id"]] = row
+        return
 
     # paths
     @property
@@ -83,6 +87,12 @@ class RunDir:
                     writer.writeheader()
                 writer.writerow(row)
             self._rows[row["rig_id"]] = {k: ("" if v is None else str(v)) for k, v in row.items()}
+        return
+
+    def rows(self) -> list[dict]:
+        """Every rig in the index that is not a failed simulation (as loaded or recorded this session)."""
+        with self._lock:
+            return [dict(row) for row in self._rows.values()]
 
     def __len__(self) -> int:
         return len(self._rows)
