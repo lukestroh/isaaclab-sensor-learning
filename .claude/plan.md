@@ -157,6 +157,58 @@ tree pixels passing the masks is unchanged (~52%).
 - [ ] During capture, assert that no render id maps to two different prim paths across frames (cheap check;
       it tells us whether the stored merged map can be trusted for older files).
 
+### Phase 0b: rendering cost (profiled 2026-10-29; see changelog)
+Rendering is ~90% of capture and the largest single NBV cost. Proposed, each change measured with `--profile`:
+- R1 `render_interval`: render only every `round(physics_hz / sensor_hz)` steps (8 at 15 Hz); 7/8 of NBV renders are
+  wasted now. Verify alignment with the frame-freshness check (frames must advance with new content).
+- R2 global illumination off for the sensor renderer. Verify the outputs are unchanged.
+- R3 drop `semantic_segmentation` (unused) unless `--save-raw`.
+- R4 remove the per-pose `sleep(0.01)` in capture.
+- R5 (investigate) tiled rendering for many tiny cameras (160 render products at 20 envs × 8 sensors).
+- **Result (2026-10-29):** R2/R3 had no measurable effect and R4 saved the expected 10 ms/pose. The renderer is
+  already tiled (one render product per sensor). The bottleneck is the `instance_segmentation` annotator: 408 → 36
+  ms per camera update at 20 envs without it (Replicator builds `idToLabels` for ~40k prims every frame).
+  R1 (`render_interval`) is moot: camera updates, not app renders, dominate `env_step`.
+- **Options to get the instance id without that annotator (decision pending):**
+  - I1 **ray-cast the ToF sensors** (Warp mesh ray casting / `MultiMeshRayCasterCamera`; 8×8 zones are rays).
+    - Per ray: the hit mesh (= instance), the face plus barycentrics → UV → bins (precomputed per mesh), the
+      distance, and the normal.
+    - No RTX rendering at all; closest to a ToF zone; matches the deferred ray-cast surrogate.
+    - Larger refactor; needs per-face UVs (wait for the upstream UV fix).
+  - I2 **look the instance id up from geometry**: depth + sensor pose → 3D point → nearest instance in a per-env
+    voxel grid built once from the static tree meshes. Keeps rendering albedo / depth / normals (36 ms). Medium
+    effort; may be ambiguous at junctions and on thin spurs.
+  - I3 **encode the instance in the texture**: 24-bit albedo = theta (6 bits) + length (5 bits) + instance (13 bits →
+    8192). Albedo alone then gives everything. Needs per-instance textures upstream and nearest-neighbor texture
+    filtering (bilinear blending corrupts packed ids at bin borders).
+  - I4 try Replicator options that skip or limit `idToLabels` (e.g. semantic filters). Unknown payoff; cheap to
+    try first.
+
+### Sensor backend decisions (2026-10-29)
+- **Ray casting for every depth-type sensor:** ToF, depth cameras, and stereo-depth stand-ins. A ray caster also
+  implements pinhole cameras (one ray per pixel), so the choice is geometry-only vs appearance rendering, and every
+  planned sensor is a depth proxy.
+  - Design: a custom Warp kernel with one merged BVH per tree, a face → part-id table (= table 1), and per-vertex
+    UVs. `wp.mesh_query_ray` gives the face and barycentrics → part, UV → bins, distance, normal.
+  - Isaac Lab's `MultiMeshRayCasterCamera` is not used: it has no UV, loops over every target mesh per ray, and its
+    mesh ids are int16.
+  - **Arm occlusion is included** (realistic, and it penalizes sensors that look back at the arm): the UR10e link
+    and slider meshes are posed from the articulation every step; a hit on the arm = occluded, no bins. The
+    gripper / sensor mount have no mesh on purpose (not needed for results).
+  - Prerequisite: the upstream UV fix (the user is regenerating trees). Validate against RTX on the same poses
+    (depth, part ids, bins) before switching.
+- **A measurement-model seam:** ideal measurement (ray hits) → measurement model (identity now) → masking + binning
+  → coverage. Later home of sensor noise, dropouts on thin / oblique surfaces, ToF zone aggregation / multipath,
+  stereo invalid pixels, and perception-model errors. Noise makes evaluations stochastic, so revisit re-evaluation
+  (N8) then.
+- **Out of scope for the "ideal sensor configuration" study:** noise and perception models. The RTX path stays
+  available for a future RGB camera.
+- **Order:**
+  1. now: the incremental render-id lookup, then the Phase 1 NBV-side work (it carries over to ray casting
+     unchanged);
+  2. after the UV fix: the ray-cast backend;
+  3. later: measurement models.
+
 ### Phase 1: capture stores per-pose bin deltas instead of raw images
 - At capture time, for each (env, pose):
   - Apply the depth and incidence-angle mask.
@@ -167,7 +219,13 @@ tree pixels passing the masks is unchanged (~52%).
 - `NBVEvaluator` loads all deltas into memory at init. This removes the h5 lazy-load path and the
   `render_id -> custom id` LUT on the scoring side. Scoring is unchanged (`score_pose_delta` already takes a
   sparse delta).
-- Raw images become an optional debug dump (`--save_raw`), off by default for NSGA runs (decision Q-B).
+- Decisions 2026-10-29: keep `sensor_idx` per row; keep the sensor pose per capture pose; mask settings are fixed at
+  capture time (real sensors); `--save-raw` stays; no backward compatibility. Class weights come from instance
+  segmentation and prim paths (semantic segmentation is unused). Lower compression than gzip-9 is acceptable.
+- NBV-side work (profiled): buffered sparse-bin logging (33% of NBV now), vectorized binning with an incremental
+  render-id LUT (10.5%), batched candidate scoring from in-memory deltas (8.1%), termination coverage every N steps
+  (3.4%).
+- Raw images become an optional debug dump (`--save-raw`), off by default for NSGA runs (decision Q-B).
   - The dump goes in a separate dir, never next to the summaries:
     `data/capture_raw/<run_id>/<rig_id>/SL-PDC_<datetime_id>_raw.h5`.
   - The summary file stays at `data/capture/<run_id>/<rig_id>/SL-PDC_<datetime_id>.h5`.
@@ -541,9 +599,9 @@ derived:                             # informational, recomputable from genome +
       metrics.json           # per-env + mean: per-class coverage, path length, t_final, termination reason, cost
       nbv_path.h5            # EvaluationDataLogger output: poses, joints, goals, sparse bin updates, bin_counts
       capture_summary.h5     # per-pose sparse deltas + tree/label metadata (Phase 1)
-  data/capture_raw/<run_id>/<rig_id>/SL-PDC_<datetime_id>_raw.h5   # only with --save_raw
+  data/capture_raw/<run_id>/<rig_id>/SL-PDC_<datetime_id>_raw.h5   # only with --save-raw
   ```
-- Raw capture for Pareto members: re-run those rigs with `--save_raw` at the end of a run (same seed), rather
+- Raw capture for Pareto members: re-run those rigs with `--save-raw` at the end of a run (same seed), rather
   than saving raw images for everyone and pruning later. Pareto membership isn't final until the run ends.
 - The worker writes `metrics.json` plus h5 files. This replaces the `SimOutputs` pickle.
 - Later analysis: hypervolume per generation, Pareto plots, per-tree spread, trajectory overlays from
@@ -639,7 +697,7 @@ their parent. Notes:
   - Measured on `SL-PDC_20261026_213705`: median 0.8 s per goal; total instances with ≥5 hits at 0.37 after 83 s
     and still rising ~2 points per 10 s.
   - Revisit the 180 s budget against the NSGA cost per evaluation once runs are timed.
-- **Q-B, what capture keeps. DECIDED:** deltas, plus an optional raw dump behind `--save_raw` in a separate,
+- **Q-B, what capture keeps. DECIDED:** deltas, plus an optional raw dump behind `--save-raw` in a separate,
   labelled dir (Phase 1).
 - **Q-C, coverage weighting. PARTLY DECIDED.**
   - NBV *scoring* is already weighted: `score_pose_delta` multiplies gains by `instance_semantic_weight`
