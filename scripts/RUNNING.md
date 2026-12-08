@@ -237,7 +237,7 @@ A fixed raster path every rig follows, run before NBV in the same process (`scri
   geometry (`/World/static/envs/env_<i>/tree`), so all per-env worlds are identical (a MuJoCo-Warp requirement). The
   robot (`newton/robot_cfg.py`): real UR10e torque ratings, slider 600 N / 0.4 m/s, per-joint gains, MuJoCo actuator
   gravity compensation, hard joint limits. A runtime patch of Newton's USD importer (`newton/import_patch.py`,
-  Newton 1.5.2 only) halves setup time.
+  Newton 1.6.1 only) halves setup time.
 - `physx/` (`Template-Sensor-Learning-PhysX-Direct-v0`): PhysX + Isaac RTX, the user's PhysX robot gains
   (`articulations/ag_robot.py`), UV texture read as raw data (RTX would otherwise linearize it as sRGB). RTX bins are
   still inaccurate against ray-cast ground truth, so prefer Newton for data.
