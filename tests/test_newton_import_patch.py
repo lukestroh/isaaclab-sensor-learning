@@ -46,10 +46,13 @@ def _stage():
 def test_static_meshes_are_read_once_with_uvs_and_without_inertia(fresh_patch):
     stage = _stage()  # keep a reference: prims of a freed in-memory stage are invalid (and passed through)
     prim = stage.GetPrimAtPath("/World/static/envs/env_0/tree/trunkId_0/meshGeom")
-    first = patch._get_mesh(prim)  # the importer's plain "physics" read
-    second = patch._get_mesh(prim, load_uvs=True)  # its render read
+    # as Newton 1.6.1's importer calls it (_get_mesh_cached): the plain "physics" read, then the render read
+    first = patch._get_mesh(prim, load_uvs=False, load_normals=False, load_visual_materials=False)
+    second = patch._get_mesh(prim, load_uvs=True, load_normals=False, load_visual_materials=False)
     assert first is second
-    assert fresh_patch["get_mesh"] == [(str(prim.GetPath()), {"load_normals": False, "load_uvs": True, "compute_inertia": False})]
+    assert fresh_patch["get_mesh"] == [(str(prim.GetPath()), {"load_normals": False, "load_uvs": True,
+                                                               "compute_inertia": False,
+                                                               "load_visual_materials": False})]
     return
 
 
@@ -57,11 +60,13 @@ def test_other_prims_and_calls_pass_through(fresh_patch):
     stage = _stage()
     robot = stage.GetPrimAtPath("/World/envs/env_0/robot/link/meshGeom")
     tree = stage.GetPrimAtPath("/World/static/envs/env_0/tree/trunkId_0/meshGeom")
-    patch._get_mesh(robot, load_uvs=True)
-    patch._get_mesh(robot, load_uvs=True)  # not cached: the robot keeps Newton's behavior
-    patch._get_mesh(tree, maxhullvert=8)  # an argument the importer does not use: not intercepted
-    assert [c[0] for c in fresh_patch["get_mesh"]] == [str(robot.GetPath())] * 2 + [str(tree.GetPath())]
-    assert fresh_patch["get_mesh"][-1][1] == {"maxhullvert": 8}
+    patch._get_mesh(robot, load_uvs=True, load_visual_materials=False)
+    patch._get_mesh(robot, load_uvs=True, load_visual_materials=False)  # not cached: the robot keeps Newton's behavior
+    patch._get_mesh(tree, maxhullvert=8, load_visual_materials=False)  # an argument the importer does not use
+    patch._get_mesh(tree, load_uvs=True)  # asks for the visual material (get_mesh's default): not intercepted
+    assert [c[0] for c in fresh_patch["get_mesh"]] == [str(robot.GetPath())] * 2 + [str(tree.GetPath())] * 2
+    assert fresh_patch["get_mesh"][-2][1] == {"maxhullvert": 8, "load_visual_materials": False}
+    assert fresh_patch["get_mesh"][-1][1] == {"load_uvs": True}
     return
 
 
@@ -126,8 +131,8 @@ def real_get_mesh(monkeypatch):
 def test_face_varying_tube_keeps_every_triangle_corner_exactly(real_get_mesh):
     stage = Usd.Stage.CreateInMemory()
     prim = _tube(stage, "/World/static/envs/env_0/tree/trunkId_0/meshGeom", face_varying=True)
-    raw = real_get_mesh(prim, load_uvs=True, compute_inertia=False)  # Newton alone: one vertex per triangle corner
-    merged = patch._get_mesh(prim, load_uvs=True)
+    raw = real_get_mesh(prim, load_uvs=True, compute_inertia=False, load_visual_materials=False)  # Newton alone: one vertex per triangle corner
+    merged = patch._get_mesh(prim, load_uvs=True, load_visual_materials=False)
     n_triangles = 2 * N_SPLIT * 2
     assert len(raw.vertices) == 3 * n_triangles
     assert len(merged.vertices) == 3 * N_SPLIT + 3  # the file's points + one seam vertex per ring (3 rings)
@@ -147,7 +152,7 @@ def test_face_varying_tube_keeps_every_triangle_corner_exactly(real_get_mesh):
 def test_seam_corners_are_not_merged(real_get_mesh):
     stage = Usd.Stage.CreateInMemory()
     prim = _tube(stage, "/World/static/envs/env_0/tree/trunkId_0/meshGeom", face_varying=True)
-    merged = patch._get_mesh(prim, load_uvs=True)
+    merged = patch._get_mesh(prim, load_uvs=True, load_visual_materials=False)
     same_point = np.all(np.isclose(merged.vertices[:, None], merged.vertices[None]), axis=-1)
     np.fill_diagonal(same_point, False)
     pairs = np.argwhere(np.triu(same_point))
@@ -159,7 +164,7 @@ def test_seam_corners_are_not_merged(real_get_mesh):
 def test_indexed_mesh_is_returned_unchanged(real_get_mesh):
     stage = Usd.Stage.CreateInMemory()
     prim = _tube(stage, "/World/static/envs/env_0/tree/trunkId_0/meshGeom", face_varying=False)
-    raw = real_get_mesh(prim, load_uvs=True, compute_inertia=False)
+    raw = real_get_mesh(prim, load_uvs=True, compute_inertia=False, load_visual_materials=False)
     assert len(raw.vertices) == 3 * N_SPLIT  # per-vertex UVs: Newton keeps the file's points
     assert patch.merge_identical_corners(raw) is raw
     return
