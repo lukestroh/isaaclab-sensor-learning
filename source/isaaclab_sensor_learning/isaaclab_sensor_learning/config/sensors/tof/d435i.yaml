@@ -8,8 +8,12 @@ dimensions:
   y: 0.025
   z: 0.025
 depth:
-  hfov: 87
-  vfov: 58
+  # Intel D400-Series datasheet (337029-017, Sept 2023), depth SKU table, D430 module (D435 / D435i):
+  # Depth FOV VGA (4:3) H:75 / V:62 / D:89 deg (HD 16:9 is H:87 / V:58; FOV varies ~ +/-3 deg unit to unit).
+  # Isaac Lab spawns cameras with square pixels, f = (fx + fy) / 2 (isaaclab.utils.sensors.
+  # convert_camera_intrinsics_to_usd): this renders 76.2 x 60.9 deg (recorded intrinsics confirm the averaging).
+  hfov: 75
+  vfov: 62
   z_near: 0.175
   z_far: 5.00
   width: 640
