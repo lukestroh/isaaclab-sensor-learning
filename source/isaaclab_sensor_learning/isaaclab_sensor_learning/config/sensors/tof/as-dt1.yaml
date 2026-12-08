@@ -2,17 +2,19 @@
 model: "as-dt1"
 sensor_type: "tof"
 data_type: "depth"
-mass: 0.045 # kg
+mass: 0.046 # kg
 dimensions:
   shape: box
   x: 0.029
   y: 0.029
   z: 0.031
 depth:
-  hfov: 35.5
-  vfov: 28.2
+  hfov: 30.0
+  vfov: 30.0
   z_near: 0.05
   z_far: 20.0
+  width: 24
+  height: 24
   sensing_unit_offset:
     x: 0.0
     y: 0.0

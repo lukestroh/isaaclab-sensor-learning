@@ -28,8 +28,17 @@ def instance_class(prim_path: str, classes: tuple[str, ...] = INSTANCE_CLASSES) 
 
 @dataclass
 class CoverageConfig:
-    # Hit thresholds k, reported side by side. Detection: an instance counts as seen at k once it has >= k hits in
-    # total. Extent: a length (theta) bin counts as hit at k once its hits summed around (along) the instance are >= k.
+    # Detection (the coverage objective): an instance counts as seen at k once at least k of its (length, theta) bins
+    # have >= bin_min_hits hits each (instance_coverage_bins). Counting bins, not pixels, keeps a sensor that puts many
+    # pixels on one spot from counting as having seen more of the part. Thresholds k reported side by side.
+    instance_min_bins: tuple[int, ...] = (1, 5)
+    bin_min_hits: int = 1
+    # Reported only (not the objective): the same detection, and the fraction of each instance's bins hit, at these
+    # per-bin hit thresholds (how many bins were seen once vs. repeatedly).
+    report_bin_min_hits: tuple[int, ...] = (1, 5)
+    # Hit thresholds k for extent: a length (theta) bin counts as hit at k once its hits summed around (along) the
+    # instance are >= k. Also the thresholds of the former detection rule, an instance with >= k hits in total
+    # (instance_coverage; reported as "seen_hits" for comparison with runs before 2026-11-19).
     instance_min_hits: tuple[int, ...] = (1, 5)
     # An instance is "continuous" when at least this fraction of its length bins is hit ...
     continuity_min_length_frac: float | dict[str, float] = 0.5  # "L"
@@ -78,6 +87,7 @@ def instance_coverage(
 ) -> dict[str, dict]:
     """
     Instance detection: the fraction of instances with at least k hits (summed over all their bins).
+    The detection rule before 2026-11-19; the coverage objective now uses instance_coverage_bins.
 
     :return: ``{cls: {"n_instances": int, "seen": {k: fraction}}}`` for each class in INSTANCE_CLASSES plus "total"
         (all instances, including any of unknown class).
@@ -91,6 +101,41 @@ def instance_coverage(
             "seen": {k: (float((hits[mask] >= k).sum()) / n if n else float("nan")) for k in min_hits},
         }
     return coverage
+
+
+def instance_coverage_bins(
+    counts: torch.Tensor, class_ids: torch.Tensor, min_bins: tuple[int, ...], bin_min_hits: int = 1
+) -> dict[str, dict]:
+    """
+    Instance detection: the fraction of instances with at least k bins that have >= bin_min_hits hits each.
+
+    :return: ``{cls: {"n_instances": int, "seen": {k: fraction}}}`` for each class in INSTANCE_CLASSES plus "total"
+        (all instances, including any of unknown class).
+    """
+    bins_seen = (counts.reshape(counts.shape[0], -1) >= bin_min_hits).sum(dim=1)
+    coverage = {}
+    for cls, mask in _class_groups(class_ids).items():
+        n = int(mask.sum())
+        coverage[cls] = {
+            "n_instances": n,
+            "seen": {k: (float((bins_seen[mask] >= k).sum()) / n if n else float("nan")) for k in min_bins},
+        }
+    return coverage
+
+
+def bin_fraction(counts: torch.Tensor, class_ids: torch.Tensor, bin_min_hits: tuple[int, ...]) -> dict[str, dict]:
+    """
+    Per class, the mean over all instances (unseen ones count 0) of the fraction of each instance's (length, theta)
+    bins with >= m hits, for each m in ``bin_min_hits``.
+
+    :return: ``{cls: {m: fraction}}`` for each class in INSTANCE_CLASSES plus "total".
+    """
+    flat = counts.reshape(counts.shape[0], -1)
+    per_instance = {m: (flat >= m).float().mean(dim=1) for m in bin_min_hits}
+    return {
+        cls: {m: (float(v[mask].mean()) if bool(mask.any()) else float("nan")) for m, v in per_instance.items()}
+        for cls, mask in _class_groups(class_ids).items()
+    }
 
 
 def instance_extent_per_instance(

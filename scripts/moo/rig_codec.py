@@ -13,6 +13,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from functools import lru_cache
 
@@ -34,6 +35,7 @@ def _load_by_path(name: str, path: str):
 
 
 _lloyd = _load_by_path("spherical_sensor_layout_generator", os.path.join(PKG_DIR, "sensor", "spherical_sensor_layout_generator.py"))
+_camera_utils = _load_by_path("camera_utils", os.path.join(PKG_DIR, "sensor", "camera_utils.py"))
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -103,6 +105,7 @@ class SensorCatalog:
             for fname in sorted(os.listdir(type_dir)):
                 if fname.endswith(".yaml"):
                     self._entries[os.path.splitext(fname)[0]] = (sensor_type, os.path.join(type_dir, fname))
+        return
 
     def _load(self, model: str) -> tuple[str, dict]:
         if model not in self._entries:
@@ -122,6 +125,43 @@ class SensorCatalog:
         if "cost" not in data:
             raise ValueError(f"Sensor {model!r} has no 'cost'")
         return float(data["cost"])
+
+    def samples_per_s(self, model: str) -> float:
+        """
+        Measurements per second: width x height of the sensor's data block (the one named by its ``data_type``, e.g.
+        ``depth`` for a ToF, ``rgb`` for a camera) x ``data_rate_hz``. The NSGA cost objective (F3); every sample is
+        treated alike across sensor types (processing differences are out of scope).
+        """
+        _, data = self._load(model)
+        block = data.get(data.get("data_type", ""), {})
+        missing = [key for key in ("width", "height") if key not in block] + (
+            [] if "data_rate_hz" in data else ["data_rate_hz"]
+        )
+        if missing:
+            raise ValueError(
+                f"Sensor {model!r} has no samples per second: missing {missing} (data_type block "
+                f"{data.get('data_type')!r})"
+            )
+        return float(block["width"]) * float(block["height"]) * float(data["data_rate_hz"])
+
+    def check(self, model: str) -> None:
+        """
+        Fail before a run starts if ``model``'s yaml cannot be evaluated: cost, samples per second, footprint, and
+        the intrinsics the rig builder computes (``dfov``, or ``hfov`` and ``vfov``, in the data block).
+        """
+        _, data = self._load(model)
+        try:
+            self.cost(model)
+            self.samples_per_s(model)
+            self.footprint(model)
+            block = data.get(data.get("data_type", ""), {})
+            _camera_utils.get_intrinsic_matrix_from_metadata(block)
+            for key in ("z_near", "z_far"):
+                if key not in block:
+                    raise ValueError(f"missing {key!r} in the {data.get('data_type')!r} block")
+        except (ValueError, TypeError, KeyError) as err:
+            raise ValueError(f"Sensor yaml for {model!r} ({self._entries[model][1]}): {err}") from err
+        return
 
     def footprint(self, model: str) -> float:
         """Diagonal (m) of the sensor's mounting face (dimensions x, y); its optical axis is the box's z."""
@@ -211,7 +251,8 @@ class RigDesign:
     site_poses: np.ndarray  # (n_sensors, 7)
     min_spacing: float  # smallest center-to-center distance between sites (m); inf for one sensor
     spacing_violation: float  # max over site pairs of (required - actual) distance; <= 0 is feasible
-    cost: float
+    cost: float  # USD (reported; no longer an objective)
+    samples_per_s: float  # sum over sensors of width x height x rate: the cost objective F3
 
     @property
     def feasible(self) -> bool:
@@ -219,7 +260,8 @@ class RigDesign:
 
     @property
     def sensor_names(self) -> list[str]:
-        return [f"{model}_s{site:02d}" for site, model in enumerate(self.models)]
+        """``<model>_s<site>``, with characters a USD prim name cannot hold (e.g. the '-' in ``as-dt1``) as '_'."""
+        return [f"{re.sub(r'[^A-Za-z0-9_]', '_', model)}_s{site:02d}" for site, model in enumerate(self.models)]
 
 
 def decode(genome: Genome, space: SearchSpace, catalog: SensorCatalog) -> RigDesign:
@@ -255,6 +297,7 @@ def decode(genome: Genome, space: SearchSpace, catalog: SensorCatalog) -> RigDes
         min_spacing=min_spacing,
         spacing_violation=violation,
         cost=float(sum(catalog.cost(m) for m in models)),
+        samples_per_s=float(sum(catalog.samples_per_s(m) for m in models)),
     )
 
 
@@ -283,6 +326,7 @@ def rig_yaml_dict(
         "derived": {
             "n_sensors": len(design.models),
             "cost_usd": design.cost,
+            "samples_per_s": design.samples_per_s,
             "min_site_spacing_m": design.min_spacing if np.isfinite(design.min_spacing) else None,
             "spacing_violation_m": design.spacing_violation if np.isfinite(design.spacing_violation) else None,
             "site_poses": np.round(design.site_poses, 6).tolist(),
@@ -295,6 +339,83 @@ def write_rig_yaml(path: str, rig: dict) -> str:
     with open(path, "w") as f:
         yaml.safe_dump(rig, f, sort_keys=False)
     return path
+
+
+_PRIM_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")  # USD prim identifier (pxr Sdf.Path.IsValidIdentifier)
+
+
+def check_rig_yaml(path: str, space: SearchSpace, catalog: SensorCatalog) -> dict:
+    """
+    Check a hand-written spherical rig yaml (``--seed-rigs``; format of data/rigs/test_rig0.yaml) before it is used,
+    and return it parsed. Raises ValueError naming the file and every problem found:
+
+    - a mapping with ``layout`` and ``sensors``;
+    - ``layout``: ``type: spherical``, numeric ``radius`` (m) and ``colatitude`` (deg), each within the search space's
+      range (values between grid points snap to the nearest one; outside the range is an error, not a snap);
+    - ``sensors``: a non-empty list, ``min_total`` ... ``max_total`` long, of mappings with ``name`` (unique, a valid
+      USD prim name: it becomes the camera prim), ``model`` (allowed by the search space) and ``sensor_type`` (the
+      model's type in the sensor catalog).
+
+    Other keys (``name``, ``description``) are allowed and ignored.
+    """
+    if not os.path.isfile(path):
+        raise ValueError(f"rig yaml {path}: no such file")
+    with open(path) as f:
+        try:
+            rig = yaml.safe_load(f)
+        except yaml.YAMLError as e:
+            raise ValueError(f"rig yaml {path}: not valid YAML ({e})") from e
+    problems = []
+    if not isinstance(rig, dict):
+        raise ValueError(f"rig yaml {path}: expected a mapping with 'layout' and 'sensors', got {type(rig).__name__}")
+    layout, sensors = rig.get("layout"), rig.get("sensors")
+
+    if not isinstance(layout, dict):
+        problems.append("'layout' must be a mapping (type, radius, colatitude)")
+    else:
+        if layout.get("type") != "spherical":
+            problems.append(f"layout.type must be 'spherical', got {layout.get('type')!r}")
+        for key, grid, unit in (("radius", space.radii_m, "m"), ("colatitude", space.colatitudes_deg, "deg")):
+            value = layout.get(key)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                problems.append(f"layout.{key} must be a number ({unit}), got {value!r}")
+            elif not min(grid) <= value <= max(grid):
+                problems.append(f"layout.{key} {value} {unit} is outside the search space's {min(grid)} ... "
+                                f"{max(grid)} {unit}")  # fmt: skip
+
+    if not isinstance(sensors, list) or not sensors:
+        problems.append("'sensors' must be a non-empty list")
+    else:
+        if not space.min_total <= len(sensors) <= space.max_total:
+            problems.append(f"{len(sensors)} sensors is outside the search space's {space.min_total} ... "
+                            f"{space.max_total}")  # fmt: skip
+        names = []
+        for i, sensor in enumerate(sensors):
+            if not isinstance(sensor, dict):
+                problems.append(f"sensors[{i}] must be a mapping (name, model, sensor_type), got {sensor!r}")
+                continue
+            missing = [k for k in ("name", "model", "sensor_type") if k not in sensor]
+            if missing:
+                problems.append(f"sensors[{i}] is missing {missing}")
+                continue
+            name, model = sensor["name"], sensor["model"]
+            names.append(name)
+            if not isinstance(name, str) or not _PRIM_NAME.fullmatch(name):
+                problems.append(f"sensors[{i}].name {name!r} is not a valid USD prim name (letters, digits, '_'; "
+                                "no leading digit)")  # fmt: skip
+            if model not in space.allowed_models:
+                problems.append(f"sensors[{i}].model {model!r} is not allowed by search space {space.name} "
+                                f"({list(space.allowed_models)})")  # fmt: skip
+            elif sensor["sensor_type"] != catalog.sensor_type(model):
+                problems.append(f"sensors[{i}].sensor_type {sensor['sensor_type']!r} does not match model {model!r} "
+                                f"({catalog.sensor_type(model)!r} in the sensor catalog)")  # fmt: skip
+        duplicates = sorted({n for n in names if names.count(n) > 1}, key=str)
+        if duplicates:
+            problems.append(f"sensor names must be unique, repeated: {duplicates}")
+
+    if problems:
+        raise ValueError(f"rig yaml {path}:\n  - " + "\n  - ".join(problems))
+    return rig
 
 
 def genome_from_rig_yaml(path: str, space: SearchSpace) -> Genome:

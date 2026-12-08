@@ -2,9 +2,9 @@
 """
 Genetic operators for the sensor-rig genome  [radius_idx, colat_idx, n_sensors, model_0, ..., model_{max_total-1}].
 
-- Platform genes (radius, colatitude, sensor count) are ordinal: mutation steps them by +-1 (sometimes +-2 for the
-  count). Crossover swaps them between parents (uniform): with only 5-20 values per gene, swapping keeps every child
-  a recombination of its parents.
+- Platform genes (radius, colatitude, sensor count) are ordinal: mutation steps them by +-1. Crossover swaps them
+  between parents (uniform): with only ~5-20 values per gene, swapping keeps every child a recombination of its
+  parents.
 - Model genes are categorical (model on Lloyd site i): uniform crossover and random-reset mutation.
 All randomness comes from pymoo's ``random_state`` so runs are reproducible from the seed.
 """
@@ -14,10 +14,18 @@ from pymoo.core.duplicate import ElementwiseDuplicateElimination
 from pymoo.core.mutation import Mutation
 from pymoo.core.repair import Repair
 from pymoo.core.sampling import Sampling
+from pymoo.core.variable import Real
 
 from moo.rig_codec import N_PLATFORM_GENES, Genome, SearchSpace
 
 RADIUS, COLAT, N_SENSORS = 0, 1, 2
+# Operator settings (run_nsga2.py --crossover-prob etc.; stored in run.yaml "operators")
+DEFAULT_OPERATORS = {
+    "crossover_prob": 0.9,  # share of parent pairs crossed (the rest are copied, then mutated)
+    "crossover_swap_prob": 0.5,  # uniform crossover: per-gene chance the children swap their parents' values
+    "mutation_platform_prob": 0.3,  # per platform gene (radius, colatitude, count): chance of a +-1 step
+    "mutation_model_rate": 1.0,  # expected model resets per child: each used site resets with rate / n_sensors
+}
 
 
 def _clip(X: np.ndarray, space: SearchSpace) -> np.ndarray:
@@ -25,12 +33,17 @@ def _clip(X: np.ndarray, space: SearchSpace) -> np.ndarray:
 
 
 class RigSampling(Sampling):
-    """Seed genomes first (e.g. test_rig0), then uniform random rigs."""
+    """
+    The initial population: every gene uniform over its range; seed genomes (``--seed-rigs``, none by default) then
+    replace the first rows, one sampled rig each, so the population size (and the evaluation budget) is unchanged.
+    Row order carries no meaning: selection draws random permutations.
+    """
 
     def __init__(self, space: SearchSpace, seeds: list[np.ndarray] | None = None):
         super().__init__()
         self.space = space
         self.seeds = [np.asarray(s, dtype=int) for s in (seeds or [])]
+        return
 
     def _do(self, problem, n_samples, *args, random_state=None, **kwargs):
         rng = random_state
@@ -41,16 +54,23 @@ class RigSampling(Sampling):
 
 
 class RigCrossover(Crossover):
-    """Two parents -> two children by uniform crossover of every gene (each gene swapped with probability 0.5)."""
+    """
+    Two parents -> two children. With probability ``prob`` (pymoo applies it per pair) the pair is crossed by uniform
+    crossover: each gene is swapped between the children with probability ``swap_prob``; otherwise the children are
+    copies of the parents.
+    """
 
-    def __init__(self, space: SearchSpace, prob: float = 0.9):
+    def __init__(self, space: SearchSpace, prob: float = DEFAULT_OPERATORS["crossover_prob"],
+                 swap_prob: float = DEFAULT_OPERATORS["crossover_swap_prob"]):  # fmt: skip
         super().__init__(n_parents=2, n_offsprings=2, prob=prob)
         self.space = space
+        self.swap_prob = swap_prob
+        return
 
     def _do(self, problem, X, *args, random_state=None, **kwargs):
         rng = random_state
         _, n_matings, n_var = X.shape
-        swap = rng.random((n_matings, n_var)) < 0.5
+        swap = rng.random((n_matings, n_var)) < self.swap_prob
         children = X.copy()
         children[0][swap], children[1][swap] = X[1][swap], X[0][swap]
         return children
@@ -58,16 +78,18 @@ class RigCrossover(Crossover):
 
 class RigMutation(Mutation):
     """
-    Per child: each platform gene steps by +-1 with probability ``prob_platform`` (the sensor count steps +-2 with
-    probability ``prob_big_count_step`` instead); each used model gene resets to a random model with probability
-    1 / n_sensors. At least one gene always changes.
+    Per child: each platform gene steps by +-1 with probability ``prob_platform``; each used model gene resets to a
+    uniformly random model with probability ``model_rate / n_sensors`` (capped at 1), i.e. ``model_rate`` resets per
+    child on average. At least one gene always changes.
     """
 
-    def __init__(self, space: SearchSpace, prob_platform: float = 0.3, prob_big_count_step: float = 0.2, **kwargs):
+    def __init__(self, space: SearchSpace, prob_platform: float = DEFAULT_OPERATORS["mutation_platform_prob"],
+                 model_rate: float = DEFAULT_OPERATORS["mutation_model_rate"], **kwargs):  # fmt: skip
         super().__init__(**kwargs)
         self.space = space
         self.prob_platform = prob_platform
-        self.prob_big_count_step = prob_big_count_step
+        self.model_rate = model_rate
+        return
 
     def _do(self, problem, X, *args, random_state=None, **kwargs):
         rng = random_state
@@ -77,12 +99,12 @@ class RigMutation(Mutation):
             before = x.copy()
             for gene in (RADIUS, COLAT, N_SENSORS):
                 if rng.random() < self.prob_platform:
-                    size = 2 if gene == N_SENSORS and rng.random() < self.prob_big_count_step else 1
-                    x[gene] += size * rng.choice((-1, 1))
+                    x[gene] += rng.choice((-1, 1))
             if n_models > 1:
                 n_used = int(np.clip(x[N_SENSORS], self.space.min_total, self.space.max_total))
+                p_reset = min(1.0, self.model_rate / n_used)
                 for site in range(n_used):
-                    if rng.random() < 1.0 / n_used:
+                    if rng.random() < p_reset:
                         x[N_PLATFORM_GENES + site] = rng.integers(0, n_models)
             x[:] = _clip(x, self.space)
             if Genome.from_x(x, self.space).canonical() == Genome.from_x(before, self.space).canonical():
@@ -96,6 +118,7 @@ class RigMutation(Mutation):
             if options:
                 x[gene] = rng.choice(options)
                 return
+        return
 
 
 class RigRepair(Repair):
@@ -104,6 +127,7 @@ class RigRepair(Repair):
     def __init__(self, space: SearchSpace):
         super().__init__()
         self.space = space
+        return
 
     def _do(self, problem, X, **kwargs):
         return _clip(X, self.space)
@@ -115,6 +139,30 @@ class RigDuplicateElimination(ElementwiseDuplicateElimination):
     def __init__(self, space: SearchSpace):
         super().__init__()
         self.space = space
+        return
 
     def is_equal(self, a, b) -> bool:
         return Genome.from_x(a.X, self.space).canonical() == Genome.from_x(b.X, self.space).canonical()
+
+
+def operator_settings(overrides: dict | None = None) -> dict:
+    """DEFAULT_OPERATORS with ``overrides`` (None values ignored), validated: probabilities in [0, 1], rate >= 0."""
+    unknown = set(overrides or {}) - set(DEFAULT_OPERATORS)
+    if unknown:
+        raise ValueError(f"unknown operator settings {sorted(unknown)}")
+    settings = {**DEFAULT_OPERATORS, **{k: v for k, v in (overrides or {}).items() if v is not None}}
+    for key in ("crossover_prob", "crossover_swap_prob", "mutation_platform_prob"):
+        if not 0.0 <= settings[key] <= 1.0:
+            raise ValueError(f"{key} must be in [0, 1], got {settings[key]}")
+    if settings["mutation_model_rate"] < 0.0:
+        raise ValueError(f"mutation_model_rate must be >= 0, got {settings['mutation_model_rate']}")
+    return {k: float(v) for k, v in settings.items()}
+
+
+def apply_operator_settings(crossover: RigCrossover, mutation: RigMutation, settings: dict) -> None:
+    """Set the operators' rates from a run's settings (on --resume, run.yaml is authoritative over the checkpoint)."""
+    crossover.prob = Real(settings["crossover_prob"], bounds=(0.5, 1.0), strict=(0.0, 1.0))
+    crossover.swap_prob = settings["crossover_swap_prob"]
+    mutation.prob_platform = settings["mutation_platform_prob"]
+    mutation.model_rate = settings["mutation_model_rate"]
+    return

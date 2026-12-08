@@ -21,6 +21,7 @@ def test_rig_fraction_and_description():
     assert pg.rig_fraction(half_nbv) == pytest.approx(pg.CAPTURE_SHARE + (1 - pg.CAPTURE_SHARE) / 2)
     assert pg.describe(half_nbv) == "NBV 90/180 s (3 envs running)"
     assert pg.rig_fraction({"phase": "nbv", "t": 500.0, "budget": 180.0, "active_envs": 1}) < 1.0  # never "done" early
+    return
 
 
 def test_generation_progress_counts_and_best(tmp_path):
@@ -36,6 +37,7 @@ def test_generation_progress_counts_and_best(tmp_path):
     progress.rig_done("rig_d", "ok", coverage=0.5, cached=True)
     assert progress._bar.n == pytest.approx(3 + pg.CAPTURE_SHARE / 2)
     text = out.getvalue()
-    assert "gen 3" in text and "rig_b: capture 50/100" in text and "best 0.500 (rig_d)" in text
+    assert "gen 3" in text and "rig_b: capture 50/100" in text and "best bin fraction 0.500 (rig_d)" in text
     assert "ok 1 infeasible 1 cached 1" in text
     progress.close()
+    return

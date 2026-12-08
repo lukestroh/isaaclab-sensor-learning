@@ -3,7 +3,8 @@
 pymoo problem for the sensor-rig search. One evaluation = decode the genome, check feasibility, then (if needed)
 simulate the rig in its own Isaac Sim process and read its metrics.json.
 
-Objectives (minimized, see moo/objectives.py): [-coverage, time to reference coverage, sensor cost].
+Objectives (minimized, see moo/objectives.py): [-bin fraction (whole tree), samples per second]; the time to the
+reference bin fraction is reported only.
 Constraints (<= 0 is feasible):
     G_spacing: Lloyd sites too close for the sensors' footprints (checked before simulating; not simulated if > 0)
     G_failed:  the simulation failed (crash, CUDA OOM, timeout)
@@ -14,7 +15,7 @@ import numpy as np
 from pymoo.core.problem import ElementwiseProblem, LoopedElementwiseEvaluation
 
 from moo import rig_codec as rc
-from moo.objectives import N_OBJ, objectives_from_metrics, placeholder_objectives
+from moo.objectives import DEFAULT_COVERAGE_RULE, N_OBJ, objectives_from_metrics, placeholder_objectives
 from moo.run_dir import RunDir
 
 N_IEQ_CONSTR = 2
@@ -26,19 +27,23 @@ class SensorRigProblem(ElementwiseProblem):
         self,
         space: rc.SearchSpace,
         catalog: rc.SensorCatalog,
-        time_budget_s: float,
         run_dir: RunDir | None = None,
         evaluator=None,
         elementwise_runner=None,
         max_consecutive_failures: int = 5,
         progress=None,
+        coverage_rule: dict | None = None,
+        policy: str = "nbv",
     ):
         """
         :param evaluator: callable(rig_yaml_path, out_dir) -> metrics dict (e.g. evaluators.SubprocessEvaluator).
-        :param time_budget_s: NBV time budget; used for placeholder objectives of rigs that were not simulated.
         :param progress: optional moo.progress.GenerationProgress (live per-generation progress bar).
         :param max_consecutive_failures: stop the run (RuntimeError) after this many simulations fail in a row, e.g. a
             setup bug that fails every rig; 0 disables. The run can be resumed once the cause is fixed.
+        :param coverage_rule: the run's coverage rule ({"bin_min_hits", "instance_min_bins"}); every evaluation must
+            have used it (default: DEFAULT_COVERAGE_RULE).
+        :param policy: the run's policy ("nbv" or "s_baseline", objectives.POLICIES values); every evaluation must
+            have used it.
         """
         super().__init__(
             n_var=space.n_var,
@@ -51,11 +56,13 @@ class SensorRigProblem(ElementwiseProblem):
         )
         self.space = space
         self.catalog = catalog
-        self.time_budget_s = float(time_budget_s)
         self.generation = 1  # set by CheckpointCallback; recorded in rig yamls and the index
         self.max_consecutive_failures = max_consecutive_failures
         self.consecutive_failures = 0
+        self.coverage_rule = dict(DEFAULT_COVERAGE_RULE if coverage_rule is None else coverage_rule)
+        self.policy = policy
         self.attach(run_dir, evaluator, elementwise_runner, progress)
+        return
 
     def attach(self, run_dir: RunDir, evaluator, elementwise_runner=None, progress=None) -> None:
         """(Re)attach the parts that cannot be pickled, e.g. after loading a checkpoint."""
@@ -65,6 +72,7 @@ class SensorRigProblem(ElementwiseProblem):
         self.progress = progress
         self._flight_lock = threading.Lock()
         self._in_flight: dict[str, threading.Event] = {}
+        return
 
     # ------------------------------------------------------------------------------------------------------------------
 
@@ -80,16 +88,18 @@ class SensorRigProblem(ElementwiseProblem):
 
     def _report(self, row: dict, cached: bool) -> None:
         if self.progress is not None:
-            coverage = row.get("coverage_mean")
-            coverage = float(coverage) if coverage not in (None, "") else None
-            self.progress.rig_done(row["rig_id"], row["status"], coverage, cached=cached)
+            fraction = row.get("bin_fraction_mean")  # F1, shown as "best" on the progress line
+            fraction = float(fraction) if fraction not in (None, "") else None
+            self.progress.rig_done(row["rig_id"], row["status"], fraction, cached=cached)
+        return
 
     def _evaluate(self, x, out, *args, **kwargs):
         genome = rc.Genome.from_x(x, self.space)
         design = rc.decode(genome, self.space, self.catalog)
         row = self._evaluate_rig(design)
-        out["F"] = [float(row["F1"]), float(row["F2"]), float(row["F3"])]
+        out["F"] = [float(row["F1"]), float(row["F3"])]
         out["G"] = [float(row["G_spacing"]), float(row["G_failed"])]
+        return
 
     def _evaluate_rig(self, design: rc.RigDesign) -> dict:
         """Cached result for this rig, waiting if another thread is already simulating it."""
@@ -126,6 +136,7 @@ class SensorRigProblem(ElementwiseProblem):
                 f"See {self.run_dir.eval_dir(row['rig_id'])}/sim.log, fix the cause, then --resume {self.run_dir.run_id} "
                 "(failed rigs are retried)."
             )
+        return
 
     def _run(self, design: rc.RigDesign) -> dict:
         g_spacing = design.spacing_violation if np.isfinite(design.spacing_violation) else -1.0
@@ -138,23 +149,24 @@ class SensorRigProblem(ElementwiseProblem):
             "colatitude": design.colatitude,
             "models": "|".join(design.models),
             "cost": design.cost,
+            "samples_per_s": design.samples_per_s,
         }
         rig = rc.rig_yaml_dict(design, self.space, self.catalog, run_id=self.run_dir.run_id, generation=self.generation)
         rig_yaml = rc.write_rig_yaml(self.run_dir.rig_yaml(design.rig_id), rig)
 
         if not design.feasible:  # never simulated
-            f = placeholder_objectives(design.cost, self.time_budget_s)
-            return {**row, "status": "infeasible", "F1": f[0], "F2": f[1], "F3": f[2], "G_failed": -1.0}
+            f = placeholder_objectives(design.samples_per_s)
+            return {**row, "status": "infeasible", "F1": f[0], "F3": f[1], "G_failed": -1.0}
 
         if self.progress is not None:
             self.progress.rig_running(design.rig_id, self.run_dir.eval_dir(design.rig_id))
         metrics = self.evaluator(rig_yaml, self.run_dir.eval_dir(design.rig_id))
         row["wall_s"] = metrics.get("wall_s")
         try:
-            summary = objectives_from_metrics(metrics, design.cost)
+            summary = objectives_from_metrics(metrics, design.samples_per_s, self.coverage_rule, self.policy)
         except (ValueError, KeyError) as e:
-            f = placeholder_objectives(design.cost, self.time_budget_s)
-            return {**row, "status": "failed", "F1": f[0], "F2": f[1], "F3": f[2], "G_failed": 1.0,
+            f = placeholder_objectives(design.samples_per_s)
+            return {**row, "status": "failed", "F1": f[0], "F3": f[1], "G_failed": 1.0,
                     "error": str(metrics.get("error", e))[:500]}  # fmt: skip
         f = summary.pop("F")
-        return {**row, **summary, "status": "ok", "F1": f[0], "F2": f[1], "F3": f[2], "G_failed": -1.0}
+        return {**row, **summary, "status": "ok", "F1": f[0], "F3": f[1], "G_failed": -1.0}

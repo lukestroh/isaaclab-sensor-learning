@@ -19,6 +19,7 @@ def test_coverage_target_stops_only_that_env():
     assert tr.update(t=1.0, step=120, coverage={0: 0.51, 1: 0.2}) == [0]
     assert tr.states[0].reason == R.COVERAGE_TARGET and tr.states[0].t_end == 1.0 and tr.states[0].step_end == 120
     assert tr.active_env_ids == [1] and not tr.all_done
+    return
 
 
 def test_time_budget():
@@ -26,6 +27,7 @@ def test_time_budget():
     assert tr.update(t=9.9, step=1, coverage={}) == []
     assert tr.update(t=10.0, step=2, coverage={}) == [0, 1]
     assert tr.all_done and all(s.reason == R.TIME_BUDGET for s in tr.states)
+    return
 
 
 def test_first_reason_is_kept():
@@ -33,6 +35,7 @@ def test_first_reason_is_kept():
     tr.update(t=2.0, step=1, coverage={})
     assert not tr.finish(0, R.PLATEAU, t=3.0, step=2)
     assert tr.states[0].reason == R.TIME_BUDGET and tr.states[0].t_end == 2.0
+    return
 
 
 def test_goal_budget():
@@ -41,6 +44,7 @@ def test_goal_budget():
     assert not tr.on_goal_assigned(0, t=1, step=1, best_score=10.0)
     assert tr.on_goal_assigned(0, t=2, step=2, best_score=10.0)
     assert tr.states[0].reason == R.GOAL_BUDGET and tr.states[0].n_goals == 2
+    return
 
 
 def test_predicted_gain_floor_is_relative_to_first_goal():
@@ -49,6 +53,7 @@ def test_predicted_gain_floor_is_relative_to_first_goal():
     assert not tr.on_goal_assigned(0, t=1, step=1, best_score=2.0)  # exactly 1%: still above the floor
     assert tr.on_goal_assigned(0, t=2, step=2, best_score=1.9)
     assert tr.states[0].reason == R.PREDICTED_GAIN_FLOOR
+    return
 
 
 def test_plateau_over_window_of_goals():
@@ -60,6 +65,7 @@ def test_plateau_over_window_of_goals():
         tr.update(t=i, step=i, coverage={0: cov})
         stopped = tr.on_goal_reached(0, t=i, step=i)
     assert stopped and tr.states[0].reason == R.PLATEAU
+    return
 
 
 def test_timeouts_consecutive_and_total():
@@ -75,6 +81,7 @@ def test_timeouts_consecutive_and_total():
     tr.on_goal_reached(1, t=3, step=3)
     assert not tr.on_goal_timeout(1, t=4, step=4)
     assert tr.on_goal_timeout(1, t=5, step=5) and tr.states[1].reason == R.UNREACHABLE_GOALS
+    return
 
 
 def test_summary_rows():
@@ -84,6 +91,7 @@ def test_summary_rows():
     assert rows[0]["reason"] == int(R.COVERAGE_TARGET) and rows[0]["reason_name"] == "COVERAGE_TARGET"
     assert rows[1]["reason_name"] == "RUNNING" and np.isnan(rows[1]["t_end"])
     assert rows[0]["final_coverage"] == 0.6
+    return
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -107,6 +115,7 @@ def test_candidates_exclude_visited_and_grow_radius_per_env(tmp_path, uv_rgb):
     # env 0: nearest unvisited pose is 0.9 m away -> radius grows to 1.1 m and finds it; env 1 unaffected (0.5 m)
     assert cands.tolist() == [[0, 2], [1, 0], [1, 1]]
     assert exhausted == []
+    return
 
 
 def test_candidates_exhausted_beyond_max_radius_or_all_visited(tmp_path, uv_rgb):
@@ -116,6 +125,7 @@ def test_candidates_exhausted_beyond_max_radius_or_all_visited(tmp_path, uv_rgb)
         visited[1, :] = True  # env 1: nothing left
         cands, exhausted = ev.get_candidate_pose_idxs(torch.zeros((2, 3)), [0, 1], visited=visited, max_radius=1.0)
     assert cands.numel() == 0 and exhausted == [0, 1]
+    return
 
 
 def test_best_pose_scores_are_returned(tmp_path, uv_rgb):
@@ -124,6 +134,7 @@ def test_best_pose_scores_are_returned(tmp_path, uv_rgb):
             torch.tensor([0]), torch.tensor([[0, 0], [0, 1]]), return_scores=True
         )
     assert best.tolist() == [[0, 0]] and scores.shape == (1,) and float(scores[0]) > 0
+    return
 
 
 def test_coverage_target_can_be_disabled():
@@ -131,3 +142,4 @@ def test_coverage_target_can_be_disabled():
     assert tr.update(t=1.0, step=1, coverage={0: 0.99, 1: 1.0}) == []  # full coverage, but no target
     assert tr.update(t=10.0, step=2, coverage={0: 0.99, 1: 1.0}) == [0, 1]
     assert all(s.reason == R.TIME_BUDGET for s in tr.states)
+    return

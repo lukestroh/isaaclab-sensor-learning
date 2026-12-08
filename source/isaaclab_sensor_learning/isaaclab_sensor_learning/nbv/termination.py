@@ -19,14 +19,16 @@ class TerminationReason(IntEnum):
     PLATEAU = 5  # coverage gained < plateau_min_gain over the last plateau_window_goals goals
     CANDIDATES_EXHAUSTED = 6  # no unvisited candidate pose within max_search_radius
     UNREACHABLE_GOALS = 7  # too many goals timed out (env failed)
+    PATH_COMPLETE = 8  # a fixed path (the S baseline) visited all its waypoints
 
 
 @dataclass
 class TerminationConfig:
-    # 1. coverage target: fraction of all instances with >= coverage_min_hits hits (instance_coverage "total").
+    # 1. coverage target: fraction of all instances seen, i.e. with >= coverage_min_bins bins that have
+    #    >= CoverageConfig.bin_min_hits hits each (NBVEvaluator.instance_coverage "total").
     #    None disables it (NSGA evaluations run to the time budget so final coverage separates good rigs).
     coverage_target: float | None = 0.5
-    coverage_min_hits: int = 5
+    coverage_min_bins: int = 5
     # 2. NBV sim-time budget (s)
     max_sim_time_s: float = 180.0
     # 3. goal budget
@@ -39,7 +41,7 @@ class TerminationConfig:
     # 5. candidate search stops expanding past this radius (m)
     max_search_radius: float = 1.0
     # 6. a goal not reached within goal_timeout_s is skipped; too many timeouts end the env as failed
-    goal_timeout_s: float = 5.0
+    goal_timeout_s: float = 10.0  # 5 s until 2026-11-04 (user: too short with realistic torques + joint-space fallback)
     max_consecutive_timeouts: int = 3
     max_total_timeouts: int = 10
 
@@ -72,6 +74,7 @@ class TerminationTracker:
     def __init__(self, n_envs: int, config: TerminationConfig | None = None):
         self.config = config if config is not None else TerminationConfig()
         self.states = [EnvTerminationState() for _ in range(n_envs)]
+        return
 
     @property
     def active_env_ids(self) -> list[int]:

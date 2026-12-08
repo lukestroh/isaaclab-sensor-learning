@@ -19,3 +19,4 @@ def test_records_first_crossing_and_path_only_while_active():
     # env 1 never reached 0.4; its last step (after stopping) adds no path
     assert rows[1] == {"reached_reference": False, "time_to_reference_s": None, "path_to_reference_m": None,
                        "path_length_m": pytest.approx(4.0)}
+    return

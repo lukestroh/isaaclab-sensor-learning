@@ -1,0 +1,30 @@
+model: "helios2narrow"
+sensor_type: "tof"
+data_type: "depth"
+mass: 0.390 # kg
+dimensions:
+  shape: box
+  x: 0.060
+  y: 0.060
+  z: 0.0775
+depth:
+  hfov: 31
+  vfov: 24
+  z_near: 0.05
+  z_far: 2.00
+  width: 640
+  height: 480
+  sensing_unit_offset:
+    x: 0.0
+    y: 0.0
+    z: 0.0
+    roll: 0.0
+    pitch: 0.0
+    yaw: 0.0
+data_rate_hz: 30
+resolution: 0.00084 # m
+accuracy:
+  pm: 0.0040 # m
+  distance: 1.0 # m
+wavelength: 850 # nm
+cost: 1745.00 # USD

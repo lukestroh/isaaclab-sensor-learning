@@ -63,12 +63,16 @@ def main():
 
 
 if __name__ == "__main__":
+    import sys
     import traceback
 
+    exit_code = 0
     try:
         main()
     except Exception as e:
+        exit_code = 1
         print(f"An error occurred: {e}")
         traceback.print_exc()
     finally:
-        simulation_app.close()
+        simulation_app.close(exit_code=exit_code)  # nonzero on failure, so a failed run never looks successful
+    sys.exit(exit_code)

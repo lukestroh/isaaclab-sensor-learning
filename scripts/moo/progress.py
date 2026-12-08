@@ -28,6 +28,8 @@ def rig_fraction(progress: dict | None) -> float:
         return 0.0
     if progress["phase"] == "capture":
         return CAPTURE_SHARE * progress["done"] / max(progress["total"], 1)
+    if progress["phase"] == "baseline":  # the S baseline, between capture and NBV: hold at the capture share
+        return CAPTURE_SHARE
     if progress["phase"] == "nbv":
         return CAPTURE_SHARE + (1.0 - CAPTURE_SHARE) * min(progress["t"] / max(progress["budget"], 1e-9), 0.999)
     return 0.0
@@ -38,6 +40,8 @@ def describe(progress: dict | None) -> str:
         return "starting"
     if progress["phase"] == "capture":
         return f"capture {progress['done']}/{progress['total']}"
+    if progress["phase"] == "baseline":
+        return f"S baseline {progress['done']}/{progress['total']} waypoints ({progress['t']:.0f} s)"
     if progress["phase"] == "nbv":
         return f"NBV {progress['t']:.0f}/{progress['budget']:.0f} s ({progress['active_envs']} envs running)"
     return progress["phase"]
@@ -51,6 +55,7 @@ class GenerationProgress:
         self._bar = None
         self._stop = threading.Event()
         self._thread = None
+        return
 
     def start(self, generation: int, n_rigs: int) -> None:
         self.close()
@@ -65,11 +70,13 @@ class GenerationProgress:
         self._stop.clear()
         self._thread = threading.Thread(target=self._poll, daemon=True)
         self._thread.start()
+        return
 
     def rig_running(self, rig_id: str, eval_dir: str) -> None:
         with self._lock:
             self._running[rig_id] = eval_dir
         self._refresh()
+        return
 
     def rig_done(self, rig_id: str, status: str, coverage: float | None = None, cached: bool = False) -> None:
         with self._lock:
@@ -79,6 +86,7 @@ class GenerationProgress:
             if coverage is not None and (self._best is None or coverage > self._best[0]):
                 self._best = (coverage, rig_id)
         self._refresh()
+        return
 
     def close(self) -> None:
         if self._thread is not None:
@@ -89,10 +97,12 @@ class GenerationProgress:
             self._refresh()
             self._bar.close()
             self._bar = None
+        return
 
     def _poll(self) -> None:
         while not self._stop.wait(self.poll_s):
             self._refresh()
+        return
 
     def _refresh(self) -> None:
         with self._lock:
@@ -103,7 +113,8 @@ class GenerationProgress:
             parts = [counts] if counts else []
             parts += [f"{rid}: {describe(p)}" for rid, p in running.items()]
             if self._best is not None:
-                parts.append(f"best {self._best[0]:.3f} ({self._best[1]})")
+                parts.append(f"best bin fraction {self._best[0]:.3f} ({self._best[1]})")
             self._bar.n = self._done + sum(rig_fraction(p) for p in running.values())
             self._bar.set_postfix_str(" | ".join(parts), refresh=False)
             self._bar.refresh()
+        return

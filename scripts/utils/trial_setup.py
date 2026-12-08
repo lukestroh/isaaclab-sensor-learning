@@ -99,11 +99,13 @@ def get_tree_metadata(env) -> dict:
             env_idx = int(match.group(1))
 
         usd_path = tree_prim.GetMetadata("references").prependedItems[0].assetPath
-        # tree_pose = tree_prim.GetAttribute("xformOp:transform").Get()
-        xformable = UsdGeom.Xformable(tree_prim)
-        tree_pose = xformable.GetLocalTransformation()
+        # tree pose relative to its env origin, on every backend. (The prim's local transform is that only on PhysX,
+        # where the tree sits under the env Xform; Newton's trees are global prims under identity Xforms
+        # (/World/static/envs/env_<i>/tree), so their local transform is the world pose.)
+        tree_pose = UsdGeom.Xformable(tree_prim).ComputeLocalToWorldTransform(Usd.TimeCode.Default())
         tree_pose_np = np.array(tree_pose).reshape(4, 4).T
         tree_pos, tree_rot_mat = math_utils.unmake_pose(torch.tensor(tree_pose_np, device=env.unwrapped.device))
+        tree_pos = tree_pos - env.unwrapped.scene.env_origins[env_idx].to(tree_pos)
         tree_str = os.path.basename(usd_path).split(".")[0].strip("_uv")
         tree_namespace, tree_type, tree_id = tree_str.split("_")
         tree_metadata[env_idx] = {

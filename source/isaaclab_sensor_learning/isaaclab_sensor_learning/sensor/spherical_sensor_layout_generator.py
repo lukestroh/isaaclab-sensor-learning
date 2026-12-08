@@ -254,21 +254,54 @@ def plot_spherical_sector(radius, colatitude_deg, n_theta=30, n_phi=60, fig: go.
 
     # get rid of the color bar
     fig.add_trace(
-        go.Surface(x=x, y=y, z=z, opacity=0.3, showscale=False, colorscale="Viridis", name="Spherical Sector")
+        go.Surface(x=x, y=y, z=z, opacity=0.3, showscale=False, colorscale="Viridis", name="Spherical Sector",
+                   hoverinfo="skip")  # it covers the sensor markers; hovering should reach them
     )
     return fig
 
 
-def plot_sensor_layout(layout_dict: dict):
+def _sensor_axes(poses: np.ndarray) -> np.ndarray:
+    """Each sensor's +Z (viewing) axis in the layout frame, from the poses' [qx, qy, qz, qw]."""
+    q_xyz, q_w = poses[:, 3:6], poses[:, 6:7]
+    z = np.array([0.0, 0.0, 1.0])
+    t = 2.0 * np.cross(q_xyz, z)
+    return z + q_w * t + np.cross(q_xyz, t)
+
+
+def sensor_layout_figure(layout_dict: dict, title: str = "Sensor layout") -> go.Figure:
+    """
+    The layout in its own frame (sphere center at the origin): the spherical cap, one marker per sensor site and an
+    arrow along each sensor's viewing axis, colored by model (one legend entry per model; hover: site, sensor name,
+    model). The cap does not take the hover.
+    """
     radius = layout_dict["radius"]
     colatitude = layout_dict["colatitude_deg"]
-    poses = layout_dict["poses"]
+    poses = np.asarray(layout_dict["poses"])
+    sensors = layout_dict.get("sensors") or [{} for _ in range(len(poses))]
+    models = [s.get("model", "") for s in sensors]
+    labels = [f"{i}: {s.get('name', '')} ({m})<br>site {i}<br>sensor {s.get('name', '')}<br>model {m}"
+              for i, (s, m) in enumerate(zip(sensors, models))]  # fmt: skip
+    axes = _sensor_axes(poses)
+    palette = ["#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#9467bd", "#8c564b"]
 
-    fig = go.Figure(
-        data=[
-            go.Scatter3d(x=poses[:, 0], y=poses[:, 1], z=poses[:, 2], mode="markers", marker=dict(size=3, color="blue"))
-        ]
-    )
+    fig = go.Figure()
+    for k, model in enumerate(dict.fromkeys(models)):  # in order of first appearance
+        idx = [i for i, m in enumerate(models) if m == model]
+        color = palette[k % len(palette)]
+        p, a, text = poses[idx], axes[idx], [labels[i] for i in idx]
+        fig.add_trace(
+            go.Scatter3d(x=p[:, 0], y=p[:, 1], z=p[:, 2], mode="markers", marker=dict(size=5, color=color),
+                         name=f"{model or 'sensor'} ({len(idx)})", legendgroup=model, text=text,
+                         hovertemplate="%{text}<extra></extra>")  # fmt: skip
+        )
+        fig.add_trace(
+            go.Cone(
+                x=p[:, 0], y=p[:, 1], z=p[:, 2], u=a[:, 0], v=a[:, 1], w=a[:, 2],
+                anchor="tail", sizemode="absolute", sizeref=0.15 * radius, showscale=False,
+                colorscale=[[0, color], [1, color]], name=f"{model} viewing axis", legendgroup=model,
+                showlegend=False, text=text, hovertemplate="%{text}<extra></extra>",
+            )  # fmt: skip
+        )
 
     fig.add_trace(
         go.Scatter3d(
@@ -283,9 +316,14 @@ def plot_sensor_layout(layout_dict: dict):
 
     fig = plot_spherical_sector(radius, colatitude, fig=fig)
 
-    fig.update_layout(scene=dict(xaxis_title="X", yaxis_title="Y", zaxis_title="Z", aspectmode="data"))
+    fig.update_layout(
+        title=title, scene=dict(xaxis_title="X", yaxis_title="Y", zaxis_title="Z", aspectmode="data")
+    )
+    return fig
 
-    fig.show()
+
+def plot_sensor_layout(layout_dict: dict):
+    sensor_layout_figure(layout_dict).show()
     return
 
 
