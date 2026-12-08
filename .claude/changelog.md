@@ -2,6 +2,50 @@
 
 Code changes made while working through `.claude/plan.md`. Newest first.
 
+## 2026-12-07: d435i depth FOV for 640 x 480 (75 x 62 deg); how Isaac Lab renders non-square intrinsics
+
+- `config/sensors/tof/d435i.yaml`: `hfov: 87, vfov: 58` -> `hfov: 75, vfov: 62`. The yaml paired the HD (16:9,
+  1280 x 720) depth FOV with the 640 x 480 (4:3) resolution, i.e. a 22% non-square pixel no real D435i has. Intel's
+  D400-Series datasheet (337029-017, Sept 2023, depth SKU table, D430 column) gives the VGA (4:3) depth FOV as
+  H 75 / V 62 / D 89 deg at 2 m (+/- 3 deg unit to unit). Resolution stays 640 x 480 (the user's choice).
+- What renders (measured): Isaac Lab spawns every pinhole camera with square pixels at f = (fx + fy) / 2
+  (`isaaclab.utils.sensors.convert_camera_intrinsics_to_usd`, unchanged since Isaac Lab `871e26aaa`, 2025-05), and
+  the renderer gets that matrix. The 5-env heavy-rig test recorded (capture.h5 `sensors/<name>/intrinsic_matrix`)
+  d435i fx = fy = 385.09 = (337.21 + 432.97) / 2 -> 79.45 x 63.86 deg with the old yaml; helios2-narrow 1141.50 =
+  (1153.88 + 1129.11) / 2 -> 31.32 x 23.75 deg (yaml 31 x 24); as-dt1 30 x 30 and vl53l8cx 48.5 x 48.5 exact.
+  With the new yaml d435i renders 76.2 x 60.9 deg (f = 408.2). d435i results from earlier runs are not comparable.
+- Corrections: the 2026-11-22 entry ("the Newton Warp renderer builds rays from f_y only", helios2-narrow
+  31.7 x 24) and the 2026-12-04 note below (non-square pixels may now render exactly; FOV taken from the horizontal
+  aperture) were wrong: the averaging happens at spawn, before any renderer, on both machines, so the Isaac Lab /
+  Newton upgrade did not change any sensor's rendered FOV.
+
+## 2026-12-04: Newton import patch updated for Newton 1.6.1 (new machine)
+
+- New machine (RTX 4090, 24 GB): Isaac Sim 6.2.0, Newton 1.6.1, warp-lang 1.17.0, torch 2.11.0+cu130. The first NSGA
+  attempts there (`nsga_20261204_162118`, `_162209`) failed every rig at `import_patch.apply()`'s version guard
+  (written against 1.5.2).
+- Checked Newton 1.6.1's importer against the four things the patch works around; none is fixed upstream:
+  1. each mesh is still read twice (`_get_mesh_cached(prim)` for the physics mesh, then `load_uvs=True`; the cache
+     still does not serve a UV request from a plain read);
+  2. the plain read still computes inertia (`get_mesh` default `compute_inertia=True`); the builder still skips
+     shape inertia for static shapes (`... and body >= 0`), and the trees' visual shapes have density 0;
+  3. material properties are now cached, but per prim path, so still one resolution per tree part;
+  4. faceVarying UVs still give every triangle corner its own vertex.
+- What changed: the importer now calls `usd.get_mesh(prim, load_uvs=..., load_normals=...,
+  load_visual_materials=False)` (it applies the material itself). The wrapper only intercepted calls with load_uvs /
+  load_normals, so it would have passed every call through and done nothing. `_get_mesh` now intercepts exactly the
+  importer's call (`IMPORTER_GET_MESH_KWARGS`, and only with `load_visual_materials=False`: a call that wants the
+  material passes through, as the cached mesh carries none) and reads with `load_visual_materials=False`.
+  `merge_identical_corners` also carries `Mesh`'s new `opacity` and `texture_transform`. The guard checks the
+  `load_visual_materials` parameter; `TESTED_NEWTON_VERSION = "1.6.1"`.
+- Check (scratch script, Newton's real `add_usd` on 2 real trees under `/World/static/`, unpatched vs patched): all
+  4,755 shapes have bitwise-identical triangle corners (positions, UVs) and material fields; one mesh read and one
+  cache hit per part, one material resolution per tree; render vertices 515,856 -> 139,518; `add_usd` 7.9 -> 2.9 s.
+- Tests: the importer's 1.6.1 call pattern is intercepted; a call asking for the material passes through.
+- Noted, not acted on: Isaac Lab's Newton Warp renderer (`newton_warp_renderer._update_camera_rays`) now builds rays
+  from the full intrinsic matrix (fx, fy, cx, cy), so non-square pixels may now render exactly (open item 8).
+  (Wrong, see 2026-12-07: cameras are spawned with fx = fy = their average, so the matrix is always square.)
+
 ## 2026-12-04: `--show-unique` for the plot scripts; wrapped vertical titles
 
 - `plot_nbv_run.py` / `plot_nsga_run.py --show-unique`: every plot written to `<out>_panels/<figure>_<panel>.html` and

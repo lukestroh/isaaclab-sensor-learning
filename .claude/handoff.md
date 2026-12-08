@@ -59,6 +59,11 @@ Coverage is measured in **bins**: each tree part (instance; class trunk / branch
 - **`data/` is git-ignored: copy by hand**: `data/joint_states/joint_states.h5` (required: the capture poses and the
   S path's joint hints) and `data/rigs/*.yaml` (test rigs). `data/runs/` (20 GB) and `data/plots/` only if old runs
   are wanted; the user considers old runs development data.
+- **Also git-ignored, copy by hand (found on the 2026-12-04 move)**: the robot USD
+  `source/.../usd/ag_robot__ur10e/ag_robot__ur10e/ag_robot__ur10e.usda` and its `payloads/*.usda` (`*.usda` is
+  ignored; only `payloads/geometries.usd` is tracked; the tracked `usd/ag_robot__ur10e.zip` is an older export whose
+  `geometries.usd` differs, so don't unpack it as a substitute), and 196 of the 200 tree USDs (only
+  `lpy_envy_0000{0,1}{,_uv}.usda` are tracked).
 - **Trees**: the USDs are tracked (`trees/models/lpy_envy_*.usda`, texture `trees/textures/mesh_uv.png`). Their
   generator `/home/luke/lpy_treesim`, branch `luke/seam-change`, has **uncommitted** UV-seam work
   (`lpy_scene_to_mesh.py`, `tree_to_usd.py`, `tests/test_uv_seam.py`): commit/push it before switching if trees will
@@ -118,8 +123,9 @@ comparing fronts; later compare both at the same sim time (~9 s).
    mutate. Known, documented, not changed.
 7. **Deferred by the user**: neighbouring sensors blocking each other's field of view (later software version);
    splitting the left-side S row change (only the right one is split).
-8. **Newton renders square pixels** (vertical FOV only): as-dt1 is set to 30° × 30° to stay exact;
-   helios2-narrow renders 31.7° wide instead of 31°.
+8. **Cameras render square pixels**: Isaac Lab spawns every pinhole camera with f = (fx + fy) / 2 (measured
+   2026-12-07, see changelog). as-dt1 is set to 30° × 30° to stay exact; helios2-narrow (31° × 24°) renders
+   31.3° × 23.75°; d435i (75° × 62°, 640×480 VGA datasheet FOV since 2026-12-07) renders 76.2° × 60.9°.
 
 ## 7. Gotchas
 
