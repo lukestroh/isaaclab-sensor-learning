@@ -83,6 +83,13 @@ def test_coverage_replay_over_time(tmp_path):
     assert run.coverage_config.instance_min_bins == (1, 5) and run.coverage_config.bin_min_hits == 1
     assert series["instances_seen"]["total"][1][0, -1] == 1.0
     assert series["length_coverage"]["spur"][1][0, -1] == pytest.approx(1 / 20)
+    # bins seen: fraction of the spur's 720 bins (1 from t = 1 s, 5 from t = 3 s); at >= 5 hits none qualifies
+    bins = series["bins_seen"]["spur"]
+    assert sorted(bins) == [1, 5]
+    np.testing.assert_allclose(bins[1][0], np.array([0, 1, 1, 5, 5]) / 720)
+    np.testing.assert_allclose(bins[5][0], 0.0)
+    # total: mean over both instances (the trunk has 1 bin seen from t = 1 s)
+    np.testing.assert_allclose(series["bins_seen"]["total"][1][0, -1], (1 / 720 + 5 / 720) / 2)
     return
 
 
@@ -158,7 +165,11 @@ def test_coverage_grid_splits_into_one_figure_per_panel(tmp_path):
     assert all(len(line) <= plots.AXIS_TITLE_WIDTH  # the row titles (vertical, on the right) are wrapped
                for a in fig.layout.annotations if a.textangle == 90 for line in a.text.split("<br>"))  # fmt: skip
     panels = plots.panel_figures(fig, "coverage")
-    assert len(panels) == 4 * len(plots.GROUPS)
+    assert len(panels) == 5 * len(plots.GROUPS)
+    # rows from whole instances down to their surface: instances seen, then bins seen
+    row_titles = [a.text.replace("<br>", " ") for a in fig.layout.annotations if a.textangle == 90]
+    assert row_titles[:2] == ["instances seen (>= k bins with >= 1 hit)", "bins seen (fraction of bins with >= k hits)"]
+    assert any(s == "coverage_bins_seen_fraction_of_bins_with_k_hits_total_n_2" for s, _ in panels), [s for s, _ in panels]
     stem, spur = next((s, f) for s, f in panels if s == "coverage_instances_seen_k_bins_with_1_hit_spur_n_1")
     assert spur.layout.title.text.startswith("coverage: instances seen (>= k bins with >= 1 hit), spur")
     r, c = 1, plots.GROUPS.index("spur") + 1
@@ -182,7 +193,7 @@ def test_show_unique_writes_and_opens_every_plot(tmp_path, monkeypatch):
                                       "--show-unique"])  # fmt: skip
     plots.main()
     files = sorted(os.listdir(tmp_path / "plots" / "run_panels"))
-    assert len(files) == 4 * len(plots.GROUPS) + 3 + 1  # coverage panels, movement panels, the EEF path
+    assert len(files) == 5 * len(plots.GROUPS) + 3 + 1  # coverage panels, movement panels, the EEF path
     assert "eef_path.html" in files and "movement_goals_assigned.html" in files
     assert len(opened) == len(files) and all(new == 1 for _, new in opened)  # each in its own window
     assert out.exists()  # the grouped report is still written

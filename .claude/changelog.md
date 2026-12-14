@@ -2,6 +2,24 @@
 
 Code changes made while working through `.claude/plan.md`. Newest first.
 
+## 2026-12-14: "Bins seen" row in the NBV coverage plot
+
+- Why: the coverage grid showed "instances seen" (an instance counts once >= 5 of its bins have >= 1 hit, the
+  `coverage` number) and then length / theta extent, but not the share of bins seen. 0.87 instances seen next to a
+  0.21 bin fraction (rig_849add96e4's S baseline) read as "87% of the tree seen".
+- `nbv_run_plots.coverage_over_time`: new metric `bins_seen`, `coverage_metrics.bin_fraction` (the F1 measure: per
+  class, mean over its instances of the fraction of each one's 20 x 36 bins with >= k hits), at k =
+  `bin_fraction_ks(cfg)` = the run's `bin_min_hits` plus `report_bin_min_hits` (1, 5). `coverage_figure`: it is row
+  2, under "instances seen" (whole instances, then their bins, then extent); title notes the different denominator.
+- Tests (`tests/test_nbv_run_plots.py`): bins-seen values replayed over time (spur 1/720 -> 5/720 bins; none at
+  >= 5 hits; total = mean over instances), row order, one panel per class for the new row, panel counts 4 -> 5 rows.
+- Checked (scratch script, no project code): the counted bins of rig_849add96e4's baseline against the tree meshes.
+  No UV-seam artifact (no impossible cells in theta bins 0 / 35; max face u span 0.125). 1.5-1.9% of seen
+  (instance, theta) cells face away from every capture sensor position (~0.004% of hits, median 1 hit, clustered in
+  theta bins 14-21; cause not established); removing them: bin fraction 0.2147 -> 0.2142, instances seen unchanged.
+  ~8% of seen cells are > 45 deg from every sensor position because `valid_pixel_mask` measures incidence against
+  the optical axis, not each pixel's ray (as its docstring states). Both reported, not changed.
+
 ## 2026-12-07: d435i depth FOV for 640 x 480 (75 x 62 deg); how Isaac Lab renders non-square intrinsics
 
 - `config/sensors/tof/d435i.yaml`: `hfov: 87, vfov: 58` -> `hfov: 75, vfov: 62`. The yaml paired the HD (16:9,

@@ -176,18 +176,26 @@ def load_run(eval_path: str, capture_path: str | None = None) -> NBVRun:
     )
 
 
+def bin_fraction_ks(cfg: "cm.CoverageConfig") -> tuple[int, ...]:
+    """Hit thresholds of the "bins seen" row: the run's ``bin_min_hits`` (the F1 rule) and the reported ones."""
+    return tuple(sorted({cfg.bin_min_hits, *cfg.report_bin_min_hits}))
+
+
 def coverage_over_time(run: NBVRun, dt: float = 1.0) -> tuple[np.ndarray, dict]:
     """
     Replay sparse bin updates and evaluate coverage metrics every ``dt`` seconds of NBV time.
 
     :return: (sample_times, series) with ``series[metric][group][k]`` an (n_envs, n_samples) array. Metrics are
-        "instances_seen" (k = bins seen, ``instance_min_bins``) plus the extent metrics ("length_coverage",
-        "theta_coverage", "continuous"; k = hits per bin, ``instance_min_hits``).
+        "instances_seen" (k = bins seen, ``instance_min_bins``), "bins_seen" (``coverage_metrics.bin_fraction``, the
+        F1 measure: mean over the class's instances of the fraction of each one's bins with >= k hits;
+        k = ``bin_fraction_ks``) plus the extent metrics ("length_coverage", "theta_coverage", "continuous"; k = hits
+        per bin, ``instance_min_hits``).
     """
     times = np.arange(0.0, run.t.max() + dt, dt)
     cfg = run.coverage_config
     ks = cfg.instance_min_hits
-    ks_of = {"instances_seen": cfg.instance_min_bins, **{m: ks for m in cm.EXTENT_METRICS}}
+    ks_of = {"instances_seen": cfg.instance_min_bins, "bins_seen": bin_fraction_ks(cfg),
+             **{m: ks for m in cm.EXTENT_METRICS}}  # fmt: skip
     series = {
         m: {g: {k: np.full((run.n_envs, len(times)), np.nan) for k in mks} for g in GROUPS} for m, mks in ks_of.items()
     }
@@ -205,10 +213,13 @@ def coverage_over_time(run: NBVRun, dt: float = 1.0) -> tuple[np.ndarray, dict]:
                 cursor = end
             counts_t = torch.from_numpy(counts)
             detection = cm.instance_coverage_bins(counts_t, run.class_ids[env], cfg.instance_min_bins, cfg.bin_min_hits)
+            fractions = cm.bin_fraction(counts_t, run.class_ids[env], ks_of["bins_seen"])
             extent = cm.instance_extent(counts_t, run.class_ids[env], ks, run.coverage_config)
             for g in GROUPS:
                 for k in cfg.instance_min_bins:
                     series["instances_seen"][g][k][env, i] = detection[g]["seen"][k]
+                for k in ks_of["bins_seen"]:
+                    series["bins_seen"][g][k][env, i] = fractions[g][k]
                 for k in ks:
                     for m in cm.EXTENT_METRICS:
                         series[m][g][k][env, i] = extent[g][k][m]
@@ -273,13 +284,15 @@ def _add_termination_lines(fig, run: NBVRun):
 
 def coverage_figure(run: NBVRun, times: np.ndarray, series: dict) -> go.Figure:
     """
-    Grid: rows = metric, columns = instance class (+ total; n = instances in env_0). Line style = threshold k, the
-    first (solid) and second (dashed) of each row's thresholds: bins seen for "instances seen", hits per bin for the
-    extent rows. Thin colored = per env, thick black = mean over envs; dotted verticals = env stop times.
+    Grid: rows = metric, columns = instance class (+ total; n = instances in env_0). Rows go from whole instances down
+    to their surface: instances seen (the coverage), bins seen (the fraction of the instances' bins, F1), then the
+    extent rows. Line style = threshold k, the first (solid) and second (dashed) of each row's thresholds: bins seen
+    for "instances seen", hits per bin for the other rows. Thin colored = per env, thick black = mean over envs; dotted verticals = env stop times.
     """
     cfg = run.coverage_config
     row_titles = {
         "instances_seen": f"instances seen (>= k bins with >= {cfg.bin_min_hits} hit)",
+        "bins_seen": "bins seen (fraction of bins with >= k hits)",
         "length_coverage": "length coverage (k hits per bin)",
         "theta_coverage": "theta coverage (k hits per bin)",
         "continuous": "continuous (k hits per bin)",
@@ -297,7 +310,9 @@ def coverage_figure(run: NBVRun, times: np.ndarray, series: dict) -> go.Figure:
                            for c, group in enumerate(GROUPS, start=1)})  # fmt: skip
     for r, metric in enumerate(row_titles, start=1):
         for c, group in enumerate(GROUPS, start=1):
-            row_ks = cfg.instance_min_bins if metric == "instances_seen" else cfg.instance_min_hits
+            row_ks = {"instances_seen": cfg.instance_min_bins, "bins_seen": bin_fraction_ks(cfg)}.get(
+                metric, cfg.instance_min_hits
+            )
             for ki, k in enumerate(row_ks):
                 _add_series(
                     fig, r, c, times, series[metric][group][k], run, dash=K_DASH[ki % len(K_DASH)],
@@ -308,7 +323,7 @@ def coverage_figure(run: NBVRun, times: np.ndarray, series: dict) -> go.Figure:
     fig.update_xaxes(title_text="NBV time (s)", row=len(row_titles))
     fig.update_layout(
         title=(
-            f"{run.name}: coverage over time (fraction of all instances of the class; "
+            f"{run.name}: coverage over time (fraction of all instances of the class; bins seen: of all their bins; "
             f"continuous: L={cfg.continuity_min_length_frac}, g={cfg.continuity_max_gap_bins})"
         ),
         height=260 * len(row_titles), template="plotly_white", legend=_LEGEND_BELOW,
